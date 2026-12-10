@@ -34,6 +34,8 @@
 4.  **Execution:** The system monitors the blockchain through Alchemy and executes actions automatically.
 
 [![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/neocarvajal/solana-workflow?utm_source=readme&utm_medium=badge)
+
+[![Architecture diagram of neocarvajal/solana-workflow](https://gitdiagram.com/neocarvajal/solana-workflow/diagram.png)](https://gitdiagram.com/neocarvajal/solana-workflow?utm_source=readme&utm_medium=picture)
 ---
 
 ## 🛠 Tech Stack
