@@ -33,6 +33,7 @@
 3.  **Decentralized Storage:** The resulting JSON workflow is pinned to **IPFS**, and its unique CID is anchored to a **Solana Program** for permanent, immutable reference.
 4.  **Execution:** The system monitors the blockchain through Alchemy and executes actions automatically.
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/neocarvajal/solana-workflow?utm_source=readme&utm_medium=badge)
 ---
 
 ## 🛠 Tech Stack
