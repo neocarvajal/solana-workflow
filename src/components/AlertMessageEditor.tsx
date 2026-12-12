@@ -1,17 +1,20 @@
 import React, { useRef } from "react";
 import { Braces } from "lucide-react";
 
-/** Variables available in Alert messages. Labels are shown on hover. */
-export const ALERT_MESSAGE_VARIABLES = [
-  { token: "price", label: "Precio del trigger" },
-  { token: "asset", label: "Activo" },
-  { token: "priceChange24h", label: "Cambio de precio en 24 h" },
-  { token: "condition", label: "Condición del trigger" },
-  { token: "value", label: "Umbral configurado" },
-  { token: "timestamp", label: "Fecha y hora" },
-  { token: "txUrl", label: "Enlace de la transacción en Solana Explorer" },
-  { token: "explorerUrl", label: "Alias de txUrl" },
-  { token: "txSignature", label: "Firma de la transacción" },
+export type AlertVariable = { token: string; label: string; group: "trigger" | "tx" | "general" };
+
+/** Variables available in Alert messages. */
+export const ALERT_MESSAGE_VARIABLES: AlertVariable[] = [
+  { token: "asset", label: "Activo", group: "trigger" },
+  { token: "price", label: "Precio del trigger", group: "trigger" },
+  { token: "priceChange24h", label: "Cambio 24 h", group: "trigger" },
+  { token: "condition", label: "Condición del trigger", group: "trigger" },
+  { token: "value", label: "Umbral configurado", group: "trigger" },
+  { token: "txUrl", label: "Enlace de la transacción", group: "tx" },
+  { token: "txSignature", label: "Firma de la transacción", group: "tx" },
+  { token: "explorerUrl", label: "Alias de txUrl", group: "tx" },
+  { token: "workflow", label: "Nombre del workflow", group: "general" },
+  { token: "timestamp", label: "Fecha y hora", group: "general" },
 ];
 
 const TOKEN_SPLIT = /(\{\{\s*[\w.]+\s*\}\})/g;
@@ -20,9 +23,11 @@ const TOKEN_ONLY = /^\{\{\s*[\w.]+\s*\}\}$/;
 function HighlightedMessage({
   value,
   onTokenClick,
+  knownTokens,
 }: {
   value: string;
   onTokenClick: (position: number) => void;
+  knownTokens: Set<string>;
 }) {
   const parts = value.split(TOKEN_SPLIT);
   let offset = 0;
@@ -36,9 +41,10 @@ function HighlightedMessage({
           return <React.Fragment key={index}>{part}</React.Fragment>;
         }
         const name = part.replace(/^\{\{\s*|\s*\}\}$/g, "");
+        const known = knownTokens.has(name);
         const label =
           ALERT_MESSAGE_VARIABLES.find((item) => item.token === name)?.label ||
-          "Variable del mensaje";
+          (known ? "Variable del mensaje" : "Variable no disponible en este flujo");
         return (
           <span
             key={index}
@@ -47,7 +53,9 @@ function HighlightedMessage({
             title={`${label} · clic para colocar el cursor al final`}
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => onTokenClick(start + part.length)}
-            className="pointer-events-auto cursor-pointer rounded bg-solana-purple/30 font-semibold text-solana-purple ring-1 ring-inset ring-solana-purple/40 transition-colors duration-150 hover:bg-solana-purple/50 hover:text-[#c084fc] hover:ring-solana-purple/70"
+            className={known
+              ? "pointer-events-auto cursor-pointer rounded bg-solana-purple/30 font-semibold text-solana-purple ring-1 ring-inset ring-solana-purple/40 transition-colors duration-150 hover:bg-solana-purple/50 hover:text-[#c084fc] hover:ring-solana-purple/70"
+              : "pointer-events-auto cursor-pointer rounded bg-destructive/15 font-semibold text-destructive/80 ring-1 ring-inset ring-destructive/30 transition-colors duration-150 hover:bg-destructive/25"}
           >
             {part}
           </span>
@@ -63,20 +71,24 @@ type AlertMessageEditorProps = {
   value: string;
   onChange: (value: string) => void;
   placeholder?: string;
+  availableVariables?: AlertVariable[];
 };
 
 /**
  * Textarea with a mirrored layer that paints `{{variables}}` in purple while
- * typing, plus purple chips that insert a variable at the cursor position.
+ * typing, plus chips that insert a variable at the cursor position.
  */
 export default function AlertMessageEditor({
   id,
   value,
   onChange,
   placeholder,
+  availableVariables,
 }: AlertMessageEditorProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
+  const variables = availableVariables && availableVariables.length > 0 ? availableVariables : ALERT_MESSAGE_VARIABLES;
+  const knownTokens = new Set(variables.map((v) => v.token));
 
   const focusCaret = (position: number) => {
     const textarea = textareaRef.current;
@@ -92,9 +104,14 @@ export default function AlertMessageEditor({
     const end = textarea?.selectionEnd ?? value.length;
     const next = `${value.slice(0, start)}${tokenText}${value.slice(end)}`;
     onChange(next);
-
     requestAnimationFrame(() => focusCaret(start + tokenText.length));
   };
+
+  const groups: { key: AlertVariable["group"]; label: string }[] = [
+    { key: "trigger", label: "Trigger" },
+    { key: "tx", label: "Transacción" },
+    { key: "general", label: "General" },
+  ];
 
   return (
     <div className="overflow-hidden rounded-lg border border-border/40 bg-muted/50 transition-all focus-within:ring-2 focus-within:ring-primary/50">
@@ -104,7 +121,7 @@ export default function AlertMessageEditor({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3 py-3 font-mono text-base leading-6 sm:py-2.5 sm:text-sm"
         >
-          <HighlightedMessage value={value} onTokenClick={focusCaret} />
+          <HighlightedMessage value={value} onTokenClick={focusCaret} knownTokens={knownTokens} />
         </div>
         <textarea
           ref={textareaRef}
@@ -127,27 +144,36 @@ export default function AlertMessageEditor({
         <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
           <Braces className="h-3.5 w-3.5 text-solana-purple" />
           Variables del mensaje
-          <span className="font-normal">· toca una para insertarla</span>
+          <span className="font-normal">· compatibles con los nodos anteriores</span>
         </div>
-        <div className="flex flex-wrap gap-1.5">
-          {ALERT_MESSAGE_VARIABLES.map((variable) => (
-            <button
-              key={variable.token}
-              type="button"
-              title={variable.label}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => insertVariable(variable.token)}
-              className="inline-flex items-center gap-0.5 rounded-full border border-solana-purple/30 bg-solana-purple/15 px-2 py-1 font-mono text-[11px] text-solana-purple transition-colors duration-150 hover:border-solana-purple/60 hover:bg-solana-purple/30 focus:outline-none focus:ring-2 focus:ring-solana-purple/50"
-            >
-              <span className="opacity-60">{"{{"}</span>
-              {variable.token}
-              <span className="opacity-60">{"}}"}</span>
-            </button>
-          ))}
+        <div className="space-y-2">
+          {groups.map((group) => {
+            const items = variables.filter((v) => v.group === group.key);
+            if (items.length === 0) return null;
+            return (
+              <div key={group.key} className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-[10px] uppercase tracking-wide text-muted-foreground/70">{group.label}</span>
+                {items.map((variable) => (
+                  <button
+                    key={variable.token}
+                    type="button"
+                    title={variable.label}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => insertVariable(variable.token)}
+                    className="inline-flex items-center gap-0.5 rounded-full border border-solana-purple/30 bg-solana-purple/15 px-2 py-1 font-mono text-[11px] text-solana-purple transition-colors duration-150 hover:border-solana-purple/60 hover:bg-solana-purple/30 focus:outline-none focus:ring-2 focus:ring-solana-purple/50"
+                  >
+                    {`{{${variable.token}}}`}
+                  </button>
+                ))}
+              </div>
+            );
+          })}
         </div>
-        <p className="mt-2 text-[10px] text-muted-foreground">
-          También puedes escribir <span className="font-mono text-solana-purple">{"{{variable}}"}</span>: se resalta en morado al instante.
-        </p>
+        {variables.every((v) => v.group !== "tx") && (
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            Las variables de transacción aparecen cuando esta alerta va después de un nodo de Transferencia o Swap.
+          </p>
+        )}
       </div>
     </div>
   );

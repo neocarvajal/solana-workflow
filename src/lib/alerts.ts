@@ -164,11 +164,19 @@ export function resolveAlertMessage(
     timestamp: source.timestamp ?? new Date().toISOString(),
   };
 
-  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (token, path: string) => {
+  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_token, path: string) => {
     const value = getPath(flat, path);
-    if (value === undefined || value === null || value === "") return token;
+    if (value === undefined || value === null || value === "") return "";
     return formatAlertValue(path, value, flat);
   });
+
+  // Limpia placeholders no resueltos y espacios sobrantes.
+  resolved = resolved
+    .replace(/\{\{\s*[\w.]+\s*\}\}/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 
   if (options?.appendPriceContext !== false && input.trim()) {
     const rawPrice = flat.price;

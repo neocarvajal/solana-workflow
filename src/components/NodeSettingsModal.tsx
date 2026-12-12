@@ -48,7 +48,8 @@ import {
 import { PublicKey } from "@solana/web3.js";
 import { notifyTxSuccess } from "@/lib/tx-toast";
 import { solscanUrl } from "@/lib/solana";
-import AlertMessageEditor from "./AlertMessageEditor";
+import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from "./AlertMessageEditor";
+import { getFlowNodes } from "@/lib/workflowStore";
 import NodeVaultSection from "./NodeVaultSection";
 
 /* ── Per-module field definitions ────────────────────────────── */
@@ -218,7 +219,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       placeholder: "Alerta de precio",
       description: "Asunto del email o título de la notificación (opcional)",
     },
-    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Precio actual de {{asset}}: {{price}}", description: "Inserta variables con los botones morados o escríbelas entre {{ }}. Se resaltan en morado. El precio y el enlace de la transacción se añaden al final si no los usas." },
+    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Precio actual de {{asset}}: {{price}}", description: "Inserta variables compatibles con los nodos anteriores. Las variables no disponibles se limpian automáticamente al enviar." },
     {
       key: "email", label: "Email destinatario", type: "email",
       showWhen: { key: "channel", equals: "email" },
@@ -341,6 +342,20 @@ const NodeSettingsModal: React.FC<{
   const nodeId = String(params.nodeKey || "").trim();
   const providerDef = getAlertProvider(emailProvider);
   const isAlertNode = node.module.type === "send_alert";
+  const availableAlertVariables = React.useMemo<AlertVariable[]>(() => {
+    if (!isAlertNode) return ALERT_MESSAGE_VARIABLES;
+    const nodes = getFlowNodes();
+    const idx = nodes.findIndex((n) => n.id === node.id);
+    const before = idx >= 0 ? nodes.slice(0, idx) : nodes;
+    const trigger = before.find((n) => n.module.kind === "trigger");
+    const hasPriceTrigger = trigger?.module.type === "price_monitor" || trigger?.module.type === "dexscreener_pair";
+    const hasTxStep = before.some((n) => n.module.type === "send_transaction" || n.module.type === "swap");
+    return ALERT_MESSAGE_VARIABLES.filter((v) => {
+      if (v.group === "tx") return hasTxStep;
+      if (v.group === "trigger") return hasPriceTrigger;
+      return true; // general
+    });
+  }, [isAlertNode, node.id]);
 
   useEffect(() => {
     return () => {
@@ -711,6 +726,7 @@ const NodeSettingsModal: React.FC<{
                       value={String(params[field.key] ?? "")}
                       onChange={(next) => handleChange(field.key, next)}
                       placeholder={field.placeholder}
+                      availableVariables={availableAlertVariables}
                     />
                   ) : field.type === "textarea" ? (
                     <textarea
