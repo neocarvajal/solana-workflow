@@ -19,7 +19,37 @@ import {
   sendAlert,
 } from "@/lib/alerts";
 import { useVaultReady } from "@/lib/useVaultReady";
+import { getWorkflowId } from "@/lib/workflowStore";
+import {
+  assetToBaseUnits,
+  baseUnitsToAmount,
+  findVaultAssetByMint,
+  isAssetSupportedOnCluster,
+  VAULT_ASSETS,
+  VAULT_ASSET_LIST,
+  type VaultAssetSymbol,
+} from "@/lib/vaultTokens";
+import { useCluster } from "@/lib/network";
+import {
+  depositVaultSol,
+  depositVaultSpl,
+  fetchVaultSnapshot,
+  initializeVaultPolicy,
+  lamportsToSol,
+  setVaultPaused,
+  updateVaultPolicy,
+  vaultScopeId,
+  withdrawVaultSol,
+  withdrawVaultSpl,
+  type VaultPolicy,
+  type VaultSnapshot,
+  type VaultWallet,
+} from "@/lib/vault";
+import { PublicKey } from "@solana/web3.js";
+import { notifyTxSuccess } from "@/lib/tx-toast";
+import { solscanUrl } from "@/lib/solana";
 import AlertMessageEditor from "./AlertMessageEditor";
+import NodeVaultSection from "./NodeVaultSection";
 
 /* ── Per-module field definitions ────────────────────────────── */
 interface FieldDef {
@@ -211,26 +241,41 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
 
   swap: [
     {
-      key: "from", label: "From Token", type: "select", description: "Token to swap from",
+      key: "from", label: "From Token", type: "select", description: "Token a depositar/vender desde la bóveda",
       options: [
-        { value: "SOL", label: "SOL" },
         { value: "USDC", label: "USDC" },
+        { value: "SOL", label: "SOL" },
         { value: "BONK", label: "BONK" },
         { value: "JUP", label: "JUP" },
-        { value: "RAY", label: "RAY" },
       ]
     },
     {
-      key: "to", label: "To Token", type: "select", description: "Token to swap into",
+      key: "to", label: "To Token", type: "select", description: "Token objetivo del swap (referencia DCA)",
       options: [
+        { value: "SOL", label: "SOL" },
         { value: "USDC", label: "USDC" },
+        { value: "BONK", label: "BONK" },
+        { value: "JUP", label: "JUP" },
+      ]
+    },
+    { key: "amount", label: "Amount", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
+    {
+      key: "priceAsset", label: "Asset a vigilar", type: "select", description: "Precio usado para evaluar la condición",
+      options: [
         { value: "SOL", label: "SOL" },
         { value: "BONK", label: "BONK" },
         { value: "JUP", label: "JUP" },
       ]
     },
-    { key: "amount", label: "Amount", type: "number", placeholder: "1", description: "Amount of the source token to swap" },
-    { key: "slippage", label: "Max Slippage %", type: "number", placeholder: "1", description: "Maximum slippage tolerance" },
+    {
+      key: "priceCondition", label: "Condición de precio", type: "select",
+      options: [
+        { value: "below", label: "Precio por debajo de" },
+        { value: "above", label: "Precio por encima de" },
+      ]
+    },
+    { key: "priceThreshold", label: "Umbral USD", type: "number", placeholder: "80", description: "El keeper ejecuta solo cuando se cumple esta condición" },
+    { key: "slippage", label: "Max Slippage %", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
   ],
 
   http_request: [
@@ -332,6 +377,17 @@ const NodeSettingsModal: React.FC<{
         : `alert-${Date.now()}`;
     setParams((prev) => ({ ...prev, nodeKey: key }));
   }, [isAlertNode, nodeId]);
+
+  useEffect(() => {
+    if (node.module.type !== "send_transaction" && node.module.type !== "swap") return;
+    const current = String(params.vaultNodeKey || "").trim();
+    if (current) return;
+    const key =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${node.module.type}-${Date.now()}`;
+    setParams((prev) => ({ ...prev, vaultNodeKey: key }));
+  }, [node.module.type, node.id, params.vaultNodeKey]);
 
   useEffect(() => {
     if (!isAlertNode) return;
@@ -917,6 +973,18 @@ const NodeSettingsModal: React.FC<{
                 {savingTelegram ? "Guardando…" : "Guardar Telegram en este nodo"}
               </button>
             </section>
+          )}
+
+          {(node.module.type === "send_transaction" || node.module.type === "swap") && (
+            <NodeVaultSection
+              nodeType={node.module.type as "send_transaction" | "swap"}
+              nodeKey={String(params.vaultNodeKey || "").trim()}
+              ownerWallet={ownerWallet}
+              destination={String(params.to || "").trim()}
+              swapFromAsset={String(params.from || "USDC")}
+              transferAsset={String(params.asset || "USDC")}
+              amountHint={params.amount}
+            />
           )}
 
           {node.module.type === "send_alert" && (

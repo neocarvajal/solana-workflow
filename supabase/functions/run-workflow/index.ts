@@ -171,14 +171,14 @@ Deno.serve(async (req) => {
                 }
               }
 
-              if (executionMode !== "vault_transfer") {
+              if (executionMode !== "vault_transfer" && executionMode !== "vault_dca") {
                 logs.push({
                   step: "send_transaction",
                   skipped: true,
                   reason: "execution_mode_not_implemented",
                   executionMode,
                   payload,
-                  note: "Este modo de fondos todavía no tiene una ruta de ejecución.",
+                  note: "Este modo de fondos todavía no tiene una ruta de ejecución para transferencias.",
                 });
                 blockStep(stepIndex);
               } else if (!vaultExecutionEnabled) {
@@ -199,16 +199,6 @@ Deno.serve(async (req) => {
                   executionMode,
                   payload,
                   note: "No se puede derivar la bóveda sin owner y workflow_id.",
-                });
-                blockStep(stepIndex);
-              } else if (vaultTransferExecuted) {
-                logs.push({
-                  step: "send_transaction",
-                  skipped: true,
-                  reason: "only_one_vault_transfer_per_run",
-                  executionMode,
-                  payload,
-                  note: "Solo se permite una transferencia de bóveda por ejecución.",
                 });
                 blockStep(stepIndex);
               } else if (assetError) {
@@ -247,6 +237,10 @@ Deno.serve(async (req) => {
                 });
                 blockStep(stepIndex);
               } else {
+                const transferNodeKey = String(step.params.vaultNodeKey || "").trim();
+                const transferScopedWorkflowId = transferNodeKey && stableWorkflowId
+                  ? `${stableWorkflowId}#${transferNodeKey}`
+                  : stableWorkflowId;
                 const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
                   method: "POST",
                   headers: {
@@ -255,7 +249,7 @@ Deno.serve(async (req) => {
                   },
                   body: JSON.stringify({
                     owner_wallet: ownerWallet,
-                    workflow_id: stableWorkflowId,
+                    workflow_id: transferScopedWorkflowId,
                     asset,
                     amount_base_units: amountBaseUnits,
                     destination: requestedDestination,
@@ -344,16 +338,112 @@ Deno.serve(async (req) => {
               });
             }
           } else if (step.type === "swap") {
-            const payload = { from: step.params.from, to: step.params.to, amount: step.params.amount };
+            const fromAsset = String(step.params.from || "USDC").toUpperCase();
+            const toAsset = String(step.params.to || "SOL").toUpperCase();
+            const payload = { from: fromAsset, to: toAsset, amount: step.params.amount };
             if (financialAutomation) {
+              // Price-gated DCA: evaluate SOL/asset price threshold before moving funds.
+              const priceAsset = String(step.params.priceAsset || "SOL").toUpperCase();
+              const priceCondition = String(step.params.priceCondition || "below");
+              const priceThreshold = Number(step.params.priceThreshold);
+              const priceSnapshot = await getPriceData(priceAsset);
+              const currentPrice = priceSnapshot.price;
+              const priceOk =
+                currentPrice !== null && Number.isFinite(priceThreshold)
+                  ? priceCondition === "above"
+                    ? currentPrice > priceThreshold
+                    : currentPrice < priceThreshold
+                  : false;
+
               logs.push({
-                step: "swap",
-                skipped: true,
-                reason: "vault_swap_not_implemented",
-                executionMode,
-                payload,
-                note: "La ruta DCA/swap de la bóveda todavía no está implementada.",
+                step: "swap_price_check",
+                asset: priceAsset,
+                price: currentPrice,
+                condition: priceCondition,
+                threshold: Number.isFinite(priceThreshold) ? priceThreshold : null,
+                passed: priceOk,
               });
+
+              if (!priceOk) {
+                logs.push({
+                  step: "swap",
+                  skipped: true,
+                  reason: "price_condition_not_met",
+                  executionMode,
+                  payload,
+                  note: `No se ejecutó: ${priceAsset} ${priceCondition} ${Number.isFinite(priceThreshold) ? priceThreshold : "?"} (precio actual: ${currentPrice ?? "n/d"}).`,
+                });
+              } else {
+                const asset = normalizeVaultAsset(fromAsset);
+                const nodeKey = String(step.params.vaultNodeKey || "").trim();
+                const scopedWorkflowId = nodeKey && stableWorkflowId ? `${stableWorkflowId}#${nodeKey}` : stableWorkflowId;
+                let amountBaseUnits: number | null = null;
+                let assetError: string | null = null;
+                if (!asset) {
+                  assetError = "Activo de origen no soportado por la bóveda. Usa SOL, USDC, JUP o BONK.";
+                } else if (!isAssetSupportedOnCluster(asset, cluster)) {
+                  assetError = `${asset} no tiene un mint SPL válido en ${cluster}.`;
+                } else {
+                  try { amountBaseUnits = assetToBaseUnits(asset, step.params.amount); }
+                  catch (e) { assetError = e instanceof Error ? e.message : "Monto inválido"; }
+                }
+
+                if (!vaultExecutionEnabled) {
+                  logs.push({ step: "swap", skipped: true, reason: "vault_execution_disabled", executionMode, payload, note: "El ejecutor de la bóveda está pausado en el servidor (kill switch)." });
+                  blockStep(stepIndex);
+                } else if (!ownerWallet || !scopedWorkflowId) {
+                  logs.push({ step: "swap", skipped: true, reason: "owner_or_workflow_missing", executionMode, payload, note: "No se puede derivar la bóveda sin owner y workflow_id." });
+                  blockStep(stepIndex);
+                } else if (assetError) {
+                  logs.push({ step: "swap", skipped: true, reason: "unsupported_asset", executionMode, payload, note: assetError });
+                  blockStep(stepIndex);
+                } else if (amountBaseUnits === null || !Number.isSafeInteger(amountBaseUnits) || amountBaseUnits <= 0) {
+                  logs.push({ step: "swap", skipped: true, reason: "invalid_amount", executionMode, payload, note: "El monto debe ser un número positivo." });
+                  blockStep(stepIndex);
+                } else if (!supabaseUrl || !serviceKey) {
+                  logs.push({ step: "swap", skipped: true, reason: "vault_server_not_configured", executionMode, payload });
+                  blockStep(stepIndex);
+                } else {
+                  const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceKey}` },
+                    body: JSON.stringify({
+                      owner_wallet: ownerWallet,
+                      workflow_id: scopedWorkflowId,
+                      asset,
+                      amount_base_units: amountBaseUnits,
+                      // destination omitted: use policy destination (owner wallet for swap vault)
+                    }),
+                  });
+                  const result = await response.json().catch(() => ({}));
+                  const minIntervalPending = response.status === 429 && /minimum interval/i.test(String(result.error || ""));
+                  if (minIntervalPending) {
+                    logs.push({ step: "swap", skipped: true, reason: "vault_min_interval", status: response.status, executionMode, payload, note: "La bóveda aún está dentro de su intervalo mínimo. Se reintentará en el próximo ciclo." });
+                  } else if (!response.ok || !result.ok) {
+                    logs.push({ step: "swap", executed: false, reason: "vault_execution_failed", status: response.status, error: String(result.error || "execute-vault failed"), executionMode, payload, note: typeof result.note === "string" ? result.note : undefined });
+                    blockStep(stepIndex);
+                  } else {
+                    vaultTransferExecuted = true;
+                    if (typeof result.signature === "string" && result.signature.trim()) {
+                      lastExecutedTx = { index: stepIndex, signature: result.signature.trim() };
+                    }
+                    logs.push({
+                      step: "swap",
+                      executed: true,
+                      mode: "vault_dca_transfer",
+                      signature: result.signature,
+                      policy: result.policy,
+                      vault: result.vault,
+                      destination: result.destination,
+                      asset,
+                      amount_base_units: result.amount_base_units ?? result.amount_lamports,
+                      executionMode,
+                      payload,
+                      note: `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement).`,
+                    });
+                  }
+                }
+              }
             } else if (notifyOnly) {
               logs.push({
                 step: "swap",

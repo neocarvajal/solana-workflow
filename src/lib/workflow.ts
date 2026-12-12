@@ -61,7 +61,7 @@ export const TRIGGER_MODULES: ModuleDef[] = [
 export const STEP_MODULES: ModuleDef[] = [
   {
     type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Send SOL / SPL", color: "#9945FF", icon: Send,
-    defaultParams: { to: "", amount: 1, asset: "USDC" }
+    defaultParams: { to: "", amount: 1, asset: "USDC", vaultNodeKey: "" }
   },
   {
     type: "send_alert", kind: "step", name: "Alert", description: "Notify user", color: "#F59E0B", icon: Bell,
@@ -82,7 +82,17 @@ export const STEP_MODULES: ModuleDef[] = [
   },
   {
     type: "swap", kind: "step", name: "Jupiter Swap", description: "Token swap", color: "#22D3EE", icon: ArrowLeftRight,
-    defaultParams: { from: "SOL", to: "USDC", amount: 1 }
+    defaultParams: {
+      from: "USDC",
+      to: "SOL",
+      amount: 1,
+      slippage: 1,
+      // Price-gated DCA: only execute when the watched asset matches condition.
+      priceAsset: "SOL",
+      priceCondition: "below",
+      priceThreshold: 80,
+      vaultNodeKey: "",
+    }
   },
   {
     type: "http_request", kind: "step", name: "HTTP Request", description: "Call an API", color: "#2196F3", icon: Globe,
@@ -162,6 +172,11 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
       // position so their config can be migrated without losing the node.
       const savedKey = typeof cleanParams.nodeKey === "string" ? cleanParams.nodeKey.trim() : "";
       cleanParams.nodeKey = savedKey || `alert-${stepIndex + 1}`;
+    }
+
+    if ((module.type === "send_transaction" || module.type === "swap") && stepIndex >= 0) {
+      const savedKey = typeof cleanParams.vaultNodeKey === "string" ? cleanParams.vaultNodeKey.trim() : "";
+      cleanParams.vaultNodeKey = savedKey || `${module.type}-${stepIndex + 1}`;
     }
 
     return cleanParams;

@@ -84,11 +84,25 @@ async function sha256(value: string | Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+export function vaultScopeId(workflowId: string, nodeKey?: string | null): string {
+  const base = String(workflowId || "").trim();
+  const key = String(nodeKey || "").trim();
+  if (!base) return base;
+  return key ? `${base}#${key}` : base;
+}
+
+export function vaultScopeLabel(nodeKey?: string | null): string {
+  const key = String(nodeKey || "").trim();
+  return key ? `nodo ${key}` : "workflow";
+}
+
 export async function getVaultAddresses(
   owner: PublicKey,
   workflowId: string,
+  nodeKey?: string | null,
 ): Promise<VaultAddresses> {
-  const workflowHash = await sha256(workflowId);
+  const scopedId = vaultScopeId(workflowId, nodeKey);
+  const workflowHash = await sha256(scopedId);
   const policy = PublicKey.findProgramAddressSync(
     [Buffer.from(POLICY_SEED), owner.toBuffer(), Buffer.from(workflowHash)],
     VAULT_PROGRAM_ID,
@@ -243,13 +257,15 @@ export async function fetchVaultActivity(
 export async function fetchVaultSnapshot(
   owner: PublicKey,
   workflowId: string,
-  connection: Connection = appConnection,
+  connection?: Connection,
+  nodeKey?: string | null,
 ): Promise<VaultSnapshot> {
-  const addresses = await getVaultAddresses(owner, workflowId);
+  const conn = connection || appConnection;
+  const addresses = await getVaultAddresses(owner, workflowId, nodeKey);
   const [account, balanceLamports, rentExemptionLamports] = await Promise.all([
-    connection.getAccountInfo(addresses.policy),
-    connection.getBalance(addresses.vault),
-    connection.getMinimumBalanceForRentExemption(0),
+    conn.getAccountInfo(addresses.policy),
+    conn.getBalance(addresses.vault),
+    conn.getMinimumBalanceForRentExemption(0),
   ]);
 
   if (account && !account.owner.equals(VAULT_PROGRAM_ID)) {
@@ -264,9 +280,9 @@ export async function fetchVaultSnapshot(
   if (policyData && policyData.assetMint !== PublicKey.default.toBase58()) {
     const mint = new PublicKey(policyData.assetMint);
     const vaultAta = getAssociatedTokenAddressSync(mint, addresses.vault, true);
-    const ataAccount = await connection.getAccountInfo(vaultAta);
+    const ataAccount = await conn.getAccountInfo(vaultAta);
     tokenBalanceBaseUnits = ataAccount
-      ? BigInt((await connection.getTokenAccountBalance(vaultAta)).value.amount)
+      ? BigInt((await conn.getTokenAccountBalance(vaultAta)).value.amount)
       : BigInt(0);
   }
 
@@ -284,8 +300,9 @@ export async function isVaultConfigured(
   owner: PublicKey,
   workflowId: string,
   connection: Connection = appConnection,
+  nodeKey?: string | null,
 ): Promise<boolean> {
-  const snapshot = await fetchVaultSnapshot(owner, workflowId, connection);
+  const snapshot = await fetchVaultSnapshot(owner, workflowId, connection, nodeKey);
   return Boolean(snapshot.policyData);
 }
 
@@ -449,6 +466,7 @@ export async function initializeVaultPolicy(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   destination: string;
   maxPerRunLamports: number;
   maxTotalLamports: number;
@@ -465,7 +483,8 @@ export async function initializeVaultPolicy(args: {
     : PublicKey.default;
   const keeper = args.keeper?.trim() ? new PublicKey(args.keeper.trim()) : null;
   if (!keeper) throw new Error("La política requiere un ejecutor autorizado");
-  const addresses = await getVaultAddresses(args.owner, args.workflowId);
+  const scopedWorkflowId = vaultScopeId(args.workflowId, args.nodeKey);
+  const addresses = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   if (destination.equals(addresses.vault)) {
     throw new Error("El destino no puede ser la propia bóveda");
   }
@@ -476,7 +495,7 @@ export async function initializeVaultPolicy(args: {
     owner: args.owner,
     policy: addresses.policy,
     vault: addresses.vault,
-    workflowId: args.workflowId,
+    workflowId: scopedWorkflowId,
     workflowHash: addresses.workflowHash,
     destination,
     assetMint,
@@ -493,6 +512,7 @@ export async function updateVaultPolicy(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   destination: string;
   maxPerRunLamports: number;
   maxTotalLamports: number;
@@ -509,7 +529,7 @@ export async function updateVaultPolicy(args: {
     : PublicKey.default;
   const keeper = args.keeper?.trim() ? new PublicKey(args.keeper.trim()) : null;
   if (!keeper) throw new Error("La política requiere un ejecutor autorizado");
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   if (destination.equals(vault)) {
     throw new Error("El destino no puede ser la propia bóveda");
   }
@@ -541,12 +561,13 @@ export async function depositVaultSol(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   amountLamports: number;
   connection?: Connection;
 }): Promise<string> {
   if (args.amountLamports <= 0) throw new Error("El depósito debe ser mayor que cero");
   const connection = args.connection || appConnection;
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -564,12 +585,13 @@ export async function withdrawVaultSol(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   amountLamports: number;
   connection?: Connection;
 }): Promise<string> {
   if (args.amountLamports <= 0) throw new Error("No hay fondos disponibles para retirar");
   const connection = args.connection || appConnection;
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -587,11 +609,12 @@ export async function setVaultPaused(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   paused: boolean;
   connection?: Connection;
 }): Promise<string> {
   const connection = args.connection || appConnection;
-  const { policy } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -643,6 +666,7 @@ export async function depositVaultSpl(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   mint: string;
   amountBaseUnits: number;
   connection?: Connection;
@@ -655,7 +679,7 @@ export async function depositVaultSpl(args: {
   if (mint.equals(PublicKey.default)) {
     throw new Error("Usa depositVaultSol para depositar SOL");
   }
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const setup = await ensureTokenAccounts({
     owner: args.owner,
     vault,
@@ -687,6 +711,7 @@ export async function withdrawVaultSpl(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   mint: string;
   amountBaseUnits: number;
   connection?: Connection;
@@ -699,7 +724,7 @@ export async function withdrawVaultSpl(args: {
   if (mint.equals(PublicKey.default)) {
     throw new Error("Usa withdrawVaultSol para retirar SOL");
   }
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const setup = await ensureTokenAccounts({
     owner: args.owner,
     vault,
