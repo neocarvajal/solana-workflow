@@ -508,13 +508,19 @@ const BottomToolbar: React.FC = () => {
               toast.info("Preparando swap…");
 
               // 1. Llamar a tu Edge Function para obtener el "Order" (Jupiter v2)
-              const { transaction, requestId } = await supabase.functions.invoke("simulate-swap", {
+              const { data: swapOrder, error: swapOrderError } = await supabase.functions.invoke("simulate-swap", {
                 body: {
                   owner: publicKey?.toBase58(),
                   params: { fromMint: from, toMint: to, amount: amount }
                 }
-              }).then(res => res.data);
-
+              });
+              if (swapOrderError) {
+                throw new Error(swapOrderError.message || "No se pudo inicializar la orden de swap");
+              }
+              const transaction = swapOrder?.transaction;
+              const requestId = swapOrder?.requestId;
+              const swapError = swapOrder?.error;
+              if (swapError) throw new Error(String(swapError));
               if (!transaction || !requestId) throw new Error("No se pudo inicializar la orden de swap");
 
               // 2. Deserializar la VersionedTransaction (v0)
