@@ -7,6 +7,7 @@ import { useCluster } from "@/lib/network";
 import { getWorkflowId } from "@/lib/workflowStore";
 import { solscanUrl, shortAddr } from "@/lib/solana";
 import { notifyTxSuccess } from "@/lib/tx-toast";
+import { supabase } from "@/integrations/supabase/client";
 import {
   depositVaultSol,
   depositVaultSpl,
@@ -165,20 +166,10 @@ export default function NodeVaultSection({
       if (maxPerRunBaseUnits <= 0) throw new Error("El máximo por ejecución debe ser mayor que cero");
       if (maxTotalBaseUnits < maxPerRunBaseUnits) throw new Error("El máximo total no puede ser menor que el máximo por ejecución");
 
-      // We need keeper pubkey - fetch from vault-config endpoint
-      const res = await fetch("/api/vault-config").catch(() => null);
-      let keeper: string | null = null;
-      if (res && res.ok) {
-        const data = await res.json().catch(() => null);
-        keeper = data?.keeper || null;
-      }
-      if (!keeper) {
-        // fallback: try supabase function URL pattern via client env not available here; use env-less call
-        const r2 = await fetch(`${process.env.NEXT_PUBLIC_SUPABASE_URL}/functions/v1/vault-config`, {
-          headers: { apikey: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "" },
-        }).catch(() => null);
-        if (r2 && r2.ok) { const d = await r2.json().catch(() => null); keeper = d?.keeper || null; }
-      }
+      // Obtener keeper desde la misma fuente que el VaultPanel global.
+      const { data: keeperData, error: keeperErr } = await supabase.functions.invoke("vault-config");
+      if (keeperErr) throw keeperErr;
+      const keeper = keeperData?.keeper ? String(keeperData.keeper) : null;
       if (!keeper) throw new Error("No se pudo obtener el ejecutor (keeper) de la bóveda.");
 
       const args = {
