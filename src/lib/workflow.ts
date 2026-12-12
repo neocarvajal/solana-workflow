@@ -87,10 +87,10 @@ export const STEP_MODULES: ModuleDef[] = [
       to: "SOL",
       amount: 1,
       slippage: 1,
-      // Price-gated DCA: only execute when the watched asset matches condition.
-      priceAsset: "SOL",
-      priceCondition: "below",
-      priceThreshold: 80,
+      // Optional extra price gate (normally the Price Monitor trigger handles this).
+      priceAsset: "",
+      priceCondition: "",
+      priceThreshold: "",
       vaultNodeKey: "",
     }
   },

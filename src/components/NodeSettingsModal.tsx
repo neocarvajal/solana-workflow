@@ -259,22 +259,6 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       ]
     },
     { key: "amount", label: "Monto", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
-    {
-      key: "priceAsset", label: "Activo a vigilar", type: "select", description: "Precio usado para evaluar la condición",
-      options: [
-        { value: "SOL", label: "SOL" },
-        { value: "BONK", label: "BONK" },
-        { value: "JUP", label: "JUP" },
-      ]
-    },
-    {
-      key: "priceCondition", label: "Condición de precio", type: "select",
-      options: [
-        { value: "below", label: "Precio por debajo de" },
-        { value: "above", label: "Precio por encima de" },
-      ]
-    },
-    { key: "priceThreshold", label: "Umbral USD", type: "number", placeholder: "80", description: "El keeper ejecuta solo cuando se cumple esta condición" },
     { key: "slippage", label: "Slippage máximo (%)", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
   ],
 

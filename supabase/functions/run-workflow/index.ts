@@ -342,27 +342,40 @@ Deno.serve(async (req) => {
             const toAsset = String(step.params.to || "SOL").toUpperCase();
             const payload = { from: fromAsset, to: toAsset, amount: step.params.amount };
             if (financialAutomation) {
-              // Price-gated DCA: evaluate SOL/asset price threshold before moving funds.
-              const priceAsset = String(step.params.priceAsset || "SOL").toUpperCase();
-              const priceCondition = String(step.params.priceCondition || "below");
-              const priceThreshold = Number(step.params.priceThreshold);
-              const priceSnapshot = await getPriceData(priceAsset);
-              const currentPrice = priceSnapshot.price;
-              const priceOk =
-                currentPrice !== null && Number.isFinite(priceThreshold)
-                  ? priceCondition === "above"
-                    ? currentPrice > priceThreshold
-                    : currentPrice < priceThreshold
-                  : false;
+              // Optional extra price gate. Usually the Price Monitor trigger already handled this.
+              const priceAsset = String(step.params.priceAsset || "").trim().toUpperCase();
+              const priceCondition = String(step.params.priceCondition || "").trim();
+              const rawThreshold = step.params.priceThreshold;
+              const hasPriceGate =
+                priceAsset !== "" &&
+                (priceCondition === "above" || priceCondition === "below") &&
+                rawThreshold !== "" &&
+                rawThreshold !== null &&
+                rawThreshold !== undefined &&
+                Number.isFinite(Number(rawThreshold));
 
-              logs.push({
-                step: "swap_price_check",
-                asset: priceAsset,
-                price: currentPrice,
-                condition: priceCondition,
-                threshold: Number.isFinite(priceThreshold) ? priceThreshold : null,
-                passed: priceOk,
-              });
+              let priceOk = true;
+              let currentPrice: number | null = null;
+              let priceThreshold: number | null = null;
+              if (hasPriceGate) {
+                priceThreshold = Number(rawThreshold);
+                const priceSnapshot = await getPriceData(priceAsset);
+                currentPrice = priceSnapshot.price;
+                priceOk =
+                  currentPrice !== null && priceThreshold !== null
+                    ? priceCondition === "above"
+                      ? currentPrice > priceThreshold
+                      : currentPrice < priceThreshold
+                    : false;
+                logs.push({
+                  step: "swap_price_check",
+                  asset: priceAsset,
+                  price: currentPrice,
+                  condition: priceCondition,
+                  threshold: priceThreshold,
+                  passed: priceOk,
+                });
+              }
 
               if (!priceOk) {
                 logs.push({
@@ -371,7 +384,7 @@ Deno.serve(async (req) => {
                   reason: "price_condition_not_met",
                   executionMode,
                   payload,
-                  note: `No se ejecutó: ${priceAsset} ${priceCondition} ${Number.isFinite(priceThreshold) ? priceThreshold : "?"} (precio actual: ${currentPrice ?? "n/d"}).`,
+                  note: `No se ejecutó: ${priceAsset} ${priceCondition} ${priceThreshold ?? "?"} (precio actual: ${currentPrice ?? "n/d"}).`,
                 });
               } else {
                 const asset = normalizeVaultAsset(fromAsset);
@@ -439,7 +452,9 @@ Deno.serve(async (req) => {
                       amount_base_units: result.amount_base_units ?? result.amount_lamports,
                       executionMode,
                       payload,
-                      note: `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement).`,
+                      note: hasPriceGate
+                        ? `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement).`
+                        : `Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement) desde el vault del nodo.`,
                     });
                   }
                 }
