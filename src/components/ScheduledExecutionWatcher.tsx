@@ -69,8 +69,10 @@ type RunLog = {
   executed?: boolean;
   signature?: string;
   amount_lamports?: number;
+  amount_base_units?: number;
+  asset?: string;
   destination?: string;
-  payload?: { to?: string; amount?: number; asset?: string };
+  payload?: { to?: string; amount?: number; asset?: string; from?: string };
   note?: string;
 };
 
@@ -171,22 +173,28 @@ function shortAddress(value: string | undefined | null) {
  * that fired the trigger. A run with no signature never moved money.
  */
 function describeFinancialOutcome(logs: RunLog[], txSignature: string | null) {
-  const transfer = logs.find((entry) => entry?.step === "send_transaction");
+  const transfer = logs.find(
+    (entry) => entry?.step === "send_transaction" || entry?.step === "swap",
+  );
 
   if (transfer?.executed === true) {
-    const amountSol =
-      typeof transfer.amount_lamports === "number"
-        ? transfer.amount_lamports / 1_000_000_000
-        : Number(transfer.payload?.amount || 0);
+    const asset = String(transfer.asset || transfer.payload?.asset || transfer.payload?.from || "SOL").toUpperCase();
+    const amount =
+      typeof transfer.amount_base_units === "number" && transfer.asset
+        ? Number(transfer.payload?.amount || 0)
+        : typeof transfer.amount_lamports === "number"
+          ? transfer.amount_lamports / 1_000_000_000
+          : Number(transfer.payload?.amount || 0);
     const destination = shortAddress(transfer.destination || transfer.payload?.to);
+    const action = transfer.step === "swap" ? "Swap/DCA" : "Transferencia";
     return {
       status: "success" as const,
-      label: `Transferencia de ${amountSol} SOL${destination ? ` a ${destination}` : ""}`,
+      label: `${action} de ${amount} ${asset}${destination ? ` a ${destination}` : ""}`,
       txSignature: transfer.signature || txSignature,
     };
   }
 
-  if (transfer && isVaultMinIntervalSkip(transfer)) {
+  if (transfer && (isVaultMinIntervalSkip(transfer) || transfer.reason === "vault_min_interval")) {
     return {
       status: "skipped" as const,
       label:
@@ -212,14 +220,16 @@ function describeFinancialOutcome(logs: RunLog[], txSignature: string | null) {
       transfer.reason === "vault_execution_disabled"
         ? "el ejecutor de la bóveda está pausado en el servidor"
         : transfer.reason === "owner_or_workflow_missing"
-          ? "faltan datos de la bóveda para transferir"
+          ? "faltan datos de la bóveda para transferir (revisa vault del nodo y workflow_id)"
           : transfer.reason === "vault_min_interval"
             ? "la bóveda aún está dentro de su intervalo mínimo; se reintentará en el próximo ciclo"
             : transfer.reason === "unsupported_asset"
               ? "el activo configurado no es compatible con la bóveda"
               : transfer.reason === "invalid_amount"
                 ? "el monto configurado no es válido"
-                : transfer.reason || "la transferencia fue omitida";
+                : transfer.reason === "price_condition_not_met"
+                  ? "la condición de precio del swap no se cumplió"
+                  : transfer.reason || "la transferencia fue omitida";
     return {
       status: "skipped" as const,
       label: `No se movieron fondos: ${reason}`,

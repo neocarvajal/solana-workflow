@@ -592,7 +592,7 @@ Deno.serve(async (req) => {
     if (vaultTransferExecuted && txSignature && sb && ownerWallet) {
       const transferLog = logs.find(
         (entry) =>
-          entry?.step === "send_transaction" &&
+          (entry?.step === "send_transaction" || entry?.step === "swap") &&
           entry?.executed === true,
       );
       const assetSymbol = normalizeVaultAsset(transferLog?.asset) || "SOL";
