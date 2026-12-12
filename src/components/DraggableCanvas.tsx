@@ -560,9 +560,10 @@ const DraggableCanvas: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setPickerOpen(false)}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted sm:hidden"
+                  onClick={() => { setPickerOpen(false); setSearch(""); }}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   aria-label="Cerrar"
+                  title="Cerrar"
                 >
                   <X className="h-5 w-5" />
                 </button>
