@@ -31,7 +31,7 @@ const Header: React.FC = () => {
   };
 
   return (
-    <div className="flex w-full min-w-0 flex-wrap items-center justify-between gap-2 px-1 z-20 sm:flex-nowrap md:gap-3">
+    <div className="dapp-topbar flex w-full min-w-0 flex-wrap items-center justify-between gap-2 px-1 z-20 sm:flex-nowrap md:gap-3">
       <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto md:gap-3">
         <input
           type="text"
@@ -44,7 +44,7 @@ const Header: React.FC = () => {
         <button
           type="button"
           onClick={() => window.dispatchEvent(new Event("open-onchain"))}
-          className="hidden h-10 shrink-0 items-center gap-1.5 rounded-lg border border-border/40 bg-muted/60 px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted sm:inline-flex"
+          className="hidden h-10 shrink-0 items-center gap-1.5 rounded-lg border border-border/40 bg-muted/60 px-2.5 text-xs font-medium text-foreground transition-all duration-150 hover:bg-muted active:scale-95 sm:inline-flex"
           title="Open on-chain workflows"
           aria-label="Open on-chain workflows"
         >
@@ -56,7 +56,7 @@ const Header: React.FC = () => {
       <div className="flex w-full min-w-0 items-center gap-2 overflow-x-auto no-scrollbar pb-0.5 sm:w-auto md:gap-3">
         <button
           onClick={handleNew}
-          className="flex min-h-10 shrink-0 items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs bg-muted hover:bg-muted/80 text-foreground rounded-lg font-medium transition-colors border border-border/40 whitespace-nowrap"
+          className="flex min-h-10 shrink-0 items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs bg-muted hover:bg-muted/80 text-foreground rounded-lg font-medium transition-all duration-150 active:scale-95 border border-border/40 whitespace-nowrap"
           title="Create a new workflow"
           aria-label="Create a new workflow"
         >
@@ -66,7 +66,7 @@ const Header: React.FC = () => {
 
         <button
           onClick={() => router.push("/dashboard")}
-          className="min-h-10 shrink-0 px-2.5 sm:px-3 py-2 rounded-full text-xs md:text-sm border border-border hover:bg-muted flex items-center gap-2 transition-colors whitespace-nowrap"
+          className="min-h-10 shrink-0 px-2.5 sm:px-3 py-2 rounded-full text-xs md:text-sm border border-border hover:bg-muted flex items-center gap-2 transition-all duration-150 active:scale-95 whitespace-nowrap"
           title="Ir al Dashboard"
           aria-label="Ir al Dashboard"
         >
@@ -76,7 +76,7 @@ const Header: React.FC = () => {
 
         <button
           onClick={() => router.push("/")}
-          className="ai-button min-h-10 shrink-0 text-xs px-3.5 py-1.5 flex items-center gap-1 whitespace-nowrap"
+          className="ai-button min-h-10 shrink-0 text-xs px-3.5 py-1.5 flex items-center gap-1 whitespace-nowrap transition-all duration-150 active:scale-95"
         >
           <span>AI Builder</span>
         </button>

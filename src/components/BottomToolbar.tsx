@@ -852,12 +852,12 @@ const BottomToolbar: React.FC = () => {
 
   return (
     <>
-      <div className="relative z-30 w-full shrink-0 border-t border-border bg-background px-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2 lg:h-12 lg:px-4 lg:py-0">
+      <div className="dapp-toolbar relative z-30 w-full shrink-0 border-t border-border bg-background px-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2 lg:h-12 lg:px-4 lg:py-0">
         <div className="flex flex-wrap items-center gap-2 lg:h-full lg:flex-nowrap lg:justify-between lg:gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2 lg:flex-nowrap lg:justify-start">
             <button
               onClick={handleSave}
-              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-colors hover:bg-muted"
+              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted"
             >
               <Save className="h-4 w-4" />
               <span>Guardar</span>
@@ -865,7 +865,7 @@ const BottomToolbar: React.FC = () => {
             <button
               onClick={runSimulation}
               disabled={isRunning || scheduledRun.status === "running"}
-              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted disabled:opacity-50"
               title={
                 scheduledRun.status === "running"
                   ? "El cron está ejecutando este workflow"
@@ -883,7 +883,7 @@ const BottomToolbar: React.FC = () => {
             </button>
             {(scheduledRun.status === "queued" || scheduledRun.status === "running") && (
               <span
-                className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 text-[11px] font-medium text-primary"
+                className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-all duration-150 active:scale-95"
                 title={
                   scheduledRun.workflowName
                     ? `${scheduledRun.workflowName} · ${scheduledRun.status === "queued" ? "esperando al cron" : "ejecución programada en curso"}`
@@ -899,7 +899,7 @@ const BottomToolbar: React.FC = () => {
             <button
               onClick={publishOnchain}
               disabled={publishing}
-              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-gradient-purple-cyan px-2.5 py-1.5 text-sm font-medium text-white transition-all hover:opacity-90 disabled:opacity-60"
+              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-gradient-purple-cyan px-2.5 py-1.5 text-sm font-medium text-white transition-all duration-150 active:scale-95 hover:opacity-90 disabled:opacity-60"
               title={
                 publishMode === "update"
                   ? "Actualizar la referencia on-chain de este workflow a la nueva versión"
@@ -949,7 +949,7 @@ const BottomToolbar: React.FC = () => {
               <button
                 onClick={() => window.dispatchEvent(new Event("open-vault"))}
                 disabled={!vaultReady}
-                className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-full border border-border px-2.5 py-1.5 text-sm text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent lg:flex-none"
+                className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-full border border-border px-2.5 py-1.5 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent lg:flex-none"
                 title={vaultDisabledTitle}
                 aria-label="Abrir bóveda"
               >
