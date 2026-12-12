@@ -241,7 +241,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
 
   swap: [
     {
-      key: "from", label: "From Token", type: "select", description: "Token a depositar/vender desde la bóveda",
+      key: "from", label: "Token de origen", type: "select", description: "Token a depositar/vender desde la bóveda",
       options: [
         { value: "USDC", label: "USDC" },
         { value: "SOL", label: "SOL" },
@@ -250,7 +250,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       ]
     },
     {
-      key: "to", label: "To Token", type: "select", description: "Token objetivo del swap (referencia DCA)",
+      key: "to", label: "Token de destino", type: "select", description: "Token objetivo del swap (referencia DCA)",
       options: [
         { value: "SOL", label: "SOL" },
         { value: "USDC", label: "USDC" },
@@ -258,9 +258,9 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
         { value: "JUP", label: "JUP" },
       ]
     },
-    { key: "amount", label: "Amount", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
+    { key: "amount", label: "Monto", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
     {
-      key: "priceAsset", label: "Asset a vigilar", type: "select", description: "Precio usado para evaluar la condición",
+      key: "priceAsset", label: "Activo a vigilar", type: "select", description: "Precio usado para evaluar la condición",
       options: [
         { value: "SOL", label: "SOL" },
         { value: "BONK", label: "BONK" },
@@ -275,7 +275,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       ]
     },
     { key: "priceThreshold", label: "Umbral USD", type: "number", placeholder: "80", description: "El keeper ejecuta solo cuando se cumple esta condición" },
-    { key: "slippage", label: "Max Slippage %", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
+    { key: "slippage", label: "Slippage máximo (%)", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
   ],
 
   http_request: [

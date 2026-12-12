@@ -128,7 +128,7 @@ const Sidebar: React.FC = () => {
         />
         <NavItem
           icon={Folder}
-          label="My Workflows"
+          label="Mis Workflows"
           active={isOrgActive}
           isExpanded={expanded}
           onClick={() => go('/dashboard/workflows', mobile)}
@@ -182,7 +182,7 @@ const Sidebar: React.FC = () => {
         )}
         <NavItem
           icon={Book}
-          label="Documentation"
+          label="Documentación"
           active={isDocActive}
           isExpanded={expanded}
           onClick={() => go('/documentation', mobile)}
