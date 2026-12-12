@@ -121,7 +121,6 @@ const NotificationCenter: React.FC = () => {
       <button
         type="button"
         className="absolute inset-0 bg-black/40 backdrop-blur-[1px] sm:bg-transparent"
-        onClick={() => setOpen(false)}
         aria-label="Cerrar notificaciones"
       />
 

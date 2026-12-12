@@ -100,7 +100,6 @@ const MobileWorkflowMenu: React.FC = () => {
               type="button"
               className="absolute inset-0 bg-background/70 backdrop-blur-sm"
               aria-label="Cerrar acciones del workflow"
-              onClick={() => setOpen(false)}
             />
             <div className="absolute inset-x-0 bottom-0 rounded-t-2xl border border-border/60 bg-card p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl">
               <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-border" />

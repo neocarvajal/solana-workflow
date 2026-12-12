@@ -605,7 +605,6 @@ const NodeSettingsModal: React.FC<{
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-      onClick={onClose}
     >
       <div
         className="relative flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-2xl sm:max-h-[85vh]"

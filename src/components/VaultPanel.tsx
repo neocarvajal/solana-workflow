@@ -484,7 +484,7 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
         </SheetTrigger>
       )}
 
-      <SheetContent className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[480px] sm:max-w-[480px] sm:p-6">
+      <SheetContent onInteractOutside={(e) => e.preventDefault()} className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[480px] sm:max-w-[480px] sm:p-6">
         <SheetHeader>
           <SheetTitle className="flex items-center justify-between gap-2 pr-8">
             <span className="flex min-w-0 items-center gap-2">

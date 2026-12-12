@@ -523,7 +523,6 @@ const DraggableCanvas: React.FC = () => {
       {pickerOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={() => setPickerOpen(false)}
         >
           <div
             className="flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-2xl sm:max-h-[80vh] sm:flex-row"

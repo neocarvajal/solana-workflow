@@ -32,7 +32,6 @@ const SettingsDialog: React.FC<{ listenForOpenEvent?: boolean }> = ({ listenForO
   const modalContent = open && (
     <div
       className="fixed inset-0 z-[9999] flex items-end justify-center bg-black/60 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-      onClick={() => setOpen(false)}
     >
       <div
         role="dialog"
