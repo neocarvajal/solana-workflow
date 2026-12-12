@@ -526,33 +526,48 @@ const BottomToolbar: React.FC = () => {
               // 2. Deserializar la VersionedTransaction (v0)
               const swapTxBuffer = Buffer.from(transaction, "base64");
               const tx = VersionedTransaction.deserialize(swapTxBuffer);
-              // 3. FIRMA (Importante: NO enviar a la red todavía)
-              // Asegúrate de que tu objeto 'wallet' tenga el método signTransaction
-              // Si usas el hook 'useWallet' de @solana/wallet-adapter-react:
-              const signedTx = await wallet.signTransaction(tx); 
+
+              // 3. Firmar (no enviar a la red; Jupiter execute la aterriza)
+              if (!wallet.signTransaction) {
+                throw new Error("La wallet conectada no soporta firmar transacciones para swap.");
+              }
+              const signedTx = await wallet.signTransaction(tx).catch((err: any) => {
+                if (err?.name === "WalletSignTransactionError" || err?.message?.toLowerCase?.().includes("reject")) {
+                  throw new Error("Cancelado por el usuario");
+                }
+                throw err;
+              });
 
               // 4. Ejecución gestionada por Jupiter (Managed Landing)
               toast.info("Ejecutando swap vía Jupiter…");
-              
-              const executeResult = await fetch("https://api.jup.ag/swap/v2/execute", {
+
+              const jupiterApiKey = process.env.NEXT_PUBLIC_JUPITER_API || process.env.NEXT_PUBLIC_JUPITER_API_KEY || "";
+              const executeHeaders: Record<string, string> = { "Content-Type": "application/json" };
+              if (jupiterApiKey) executeHeaders["x-api-key"] = jupiterApiKey;
+
+              const executeRes = await fetch("https://api.jup.ag/swap/v2/execute", {
                 method: "POST",
-                headers: { 
-                  "Content-Type": "application/json",
-                  "x-api-key": process.env.NEXT_PUBLIC_JUPITER_API
-                },
+                headers: executeHeaders,
                 body: JSON.stringify({
                   signedTransaction: Buffer.from(signedTx.serialize()).toString("base64"),
                   requestId: requestId,
                 }),
-              }).then(r => r.json());
+              });
 
-              if (executeResult.error) {
-                console.error("Jupiter Execute Error:", executeResult);
-                throw new Error(`Falló la ejecución: ${executeResult.error}`);
+              const executeText = await executeRes.text();
+              let executeResult: any = {};
+              try { executeResult = executeText ? JSON.parse(executeText) : {}; } catch { executeResult = { raw: executeText }; }
+
+              if (!executeRes.ok || executeResult.error) {
+                console.error("Jupiter Execute Error:", executeRes.status, executeResult);
+                const msg = executeResult?.error || executeResult?.message || executeResult?.raw || `HTTP ${executeRes.status}`;
+                throw new Error(`Falló la ejecución: ${msg}`);
               }
 
               // 5. Éxito
-              desc = `Swap de ${amount} ${from.slice(0, 4)}... a ${to.slice(0, 4)}...`;
+              const fromLabel = String(from || "").slice(0, 6);
+              const toLabel = String(to || "").slice(0, 6);
+              desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}...`;
               if (executeResult.signature) {
                 stepSignature = executeResult.signature;
                 notifyTxSuccess("Swap completado correctamente", executeResult.signature, {
@@ -561,7 +576,7 @@ const BottomToolbar: React.FC = () => {
               } else {
                 toast.success("¡Swap completado correctamente!", { description: desc });
               }
-              simulatedTxSnapshot = { signature: executeResult.signature, actionType: "swap" };
+              simulatedTxSnapshot = { signature: executeResult.signature || null, actionType: "swap" };
               setLastTxData(simulatedTxSnapshot);
             }
               // desc = `Swapped ${node.params.amount || 1} ${node.params.from || 'SOL'} for ${node.params.to || 'USDC'} via Jupiter`;
