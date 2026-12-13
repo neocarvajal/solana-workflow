@@ -34,6 +34,7 @@ const DraggableCanvas: React.FC = () => {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [insertIndex, setInsertIndex] = useState<number>(0);
   const [search, setSearch] = useState("");
+  const [pickerCategory, setPickerCategory] = useState<"all" | "ai" | "triggers" | "actions">("all");
   const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
   const [errorNodeId, setErrorNodeIdState] = useState<string | null>(getErrorNodeId());
   const [savedNodeId, setSavedNodeIdState] = useState<string | null>(getSavedNodeId());
@@ -267,6 +268,7 @@ const DraggableCanvas: React.FC = () => {
   const openPicker = (index: number) => {
     setInsertIndex(index);
     setSearch("");
+    setPickerCategory(nodes.length === 0 ? "all" : "actions");
     setPickerOpen(true);
   };
 
@@ -322,9 +324,21 @@ const DraggableCanvas: React.FC = () => {
     setPickerOpen(false);
   };
 
-  const filtered = (nodes.length === 0 ? ALL_MODULES : STEP_MODULES).filter(
-    (a) => a.name.toLowerCase().includes(search.toLowerCase())
-  );
+  const baseModules = nodes.length === 0 ? ALL_MODULES : STEP_MODULES;
+  const filtered = baseModules.filter((m) => {
+    const q = search.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      m.name.toLowerCase().includes(q) ||
+      (m.description || "").toLowerCase().includes(q) ||
+      m.type.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (pickerCategory === "all") return true;
+    if (pickerCategory === "triggers") return m.kind === "trigger";
+    if (pickerCategory === "actions") return m.kind === "step" && m.type !== "ai_decision";
+    if (pickerCategory === "ai") return m.type === "ai_decision";
+    return true;
+  });
 
   /* ── SVG connections ───────────────────────── */
   const renderConnections = () => {
@@ -532,17 +546,34 @@ const DraggableCanvas: React.FC = () => {
             aria-label="Añadir módulo"
           >
             <div className="hidden w-40 shrink-0 flex-col gap-1 border-r border-border/40 bg-muted/30 p-3 sm:flex md:w-48">
-              <button className="flex min-h-10 items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-sm font-medium text-primary">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("all")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "all" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <span className="grid place-items-center w-5 h-5">▦</span>
                 All modules
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("ai")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "ai" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Sparkles className="h-4 w-4" /> AI modules
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("triggers")}
+                disabled={nodes.length > 0}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${pickerCategory === "triggers" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Zap className="h-4 w-4" /> Triggers
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("actions")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "actions" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Wrench className="h-4 w-4" /> Actions
               </button>
             </div>
