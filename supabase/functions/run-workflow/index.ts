@@ -1,6 +1,7 @@
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { deliverAlert, resolveAlertMessage } from "../_shared/alerts.ts";
+import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
   baseUnitsToAmount,
@@ -311,9 +312,7 @@ Deno.serve(async (req) => {
                 blockStep(stepIndex);
               } else {
                 const transferNodeKey = String(step.params.vaultNodeKey || "").trim();
-                const transferScopedWorkflowId = transferNodeKey && stableWorkflowId
-                  ? `${stableWorkflowId}#${transferNodeKey}`
-                  : stableWorkflowId;
+                const transferScopedWorkflowId = vaultScopeId(stableWorkflowId, transferNodeKey);
                 const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
                   method: "POST",
                   headers: {
@@ -462,7 +461,7 @@ Deno.serve(async (req) => {
               } else {
                 const asset = normalizeVaultAsset(fromAsset);
                 const nodeKey = String(step.params.vaultNodeKey || "").trim();
-                const scopedWorkflowId = nodeKey && stableWorkflowId ? `${stableWorkflowId}#${nodeKey}` : stableWorkflowId;
+                const scopedWorkflowId = vaultScopeId(stableWorkflowId, nodeKey);
                 let amountBaseUnits: number | null = null;
                 let assetError: string | null = null;
                 if (!asset) {

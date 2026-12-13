@@ -88,7 +88,31 @@ export function vaultScopeId(workflowId: string, nodeKey?: string | null): strin
   const base = String(workflowId || "").trim();
   const key = String(nodeKey || "").trim();
   if (!base) return base;
-  return key ? `${base}#${key}` : base;
+  const scoped = key ? `${base}#${key}` : base;
+  // The on-chain program stores this id as a string and rejects more than 64
+  // bytes. UUID workflow ids + UUID node keys (36 + 1 + 36) exceed that, so we
+  // derive a compact, deterministic id only for the over-long cases. Short ids
+  // (e.g. "#alert-1") are returned unchanged so existing policies stay valid.
+  if (Buffer.byteLength(scoped, "utf8") <= MAX_WORKFLOW_ID_BYTES) return scoped;
+  return compactVaultScopeId(scoped);
+}
+
+/**
+ * Deterministic short identifier for scoped ids that exceed the on-chain
+ * 64-byte limit. Must stay byte-for-byte in sync with the Deno copy in
+ * supabase/functions/_shared/vault.ts (both sides derive the same PDA).
+ */
+export function compactVaultScopeId(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  const a = h1.toString(16).padStart(8, "0");
+  const b = h2.toString(16).padStart(8, "0");
+  return `wf${a}${b}`;
 }
 
 export function vaultScopeLabel(nodeKey?: string | null): string {

@@ -86,6 +86,33 @@ export async function getVaultAddresses(
   return { policy, vault, workflowHash };
 }
 
+/**
+ * Builds the per-node workflow id. Over-long ids (UUID + "#" + UUID) are
+ * compacted deterministically to fit the on-chain 64-byte limit. Keep this in
+ * sync with src/lib/vault.ts.
+ */
+export function vaultScopeId(workflowId: string, nodeKey?: string | null): string {
+  const base = String(workflowId || "").trim();
+  const key = String(nodeKey || "").trim();
+  if (!base) return base;
+  const scoped = key ? `${base}#${key}` : base;
+  if (Buffer.byteLength(scoped, "utf8") <= MAX_WORKFLOW_ID_BYTES) return scoped;
+  return compactVaultScopeId(scoped);
+}
+
+export function compactVaultScopeId(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  const a = h1.toString(16).padStart(8, "0");
+  const b = h2.toString(16).padStart(8, "0");
+  return `wf${a}${b}`;
+}
+
 function readPubkey(data: Uint8Array, offset: number): PublicKey {
   return new PublicKey(data.subarray(offset, offset + 32));
 }
