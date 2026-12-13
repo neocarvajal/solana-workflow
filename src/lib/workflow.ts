@@ -43,34 +43,34 @@ export interface ModuleDef {
 
 export const TRIGGER_MODULES: ModuleDef[] = [
   {
-    type: "price_monitor", kind: "trigger", name: "Price Monitor", description: "Triggers on token price", color: "#14F195", icon: LineChart,
+    type: "price_monitor", kind: "trigger", name: "Price Monitor", description: "Vigila el precio de un token y dispara el flujo", color: "#14F195", icon: LineChart,
     defaultParams: { asset: "SOL", condition: "below", value: 80, interval: "1m" }
   },
   {
-    type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Watch a pair", color: "#FF6B6B", icon: Activity,
+    type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Vigila un par de DEX en DexScreener", color: "#FF6B6B", icon: Activity,
     defaultParams: { pairAddress: "", metric: "price", condition: "above", value: 0 }
   },
   {
-    type: "raydium_pool", kind: "trigger", name: "Raydium Pool", description: "Precio/liquidez de un pool", color: "#00C2FF", icon: Droplets,
+    type: "raydium_pool", kind: "trigger", name: "Raydium Pool", description: "Precio y liquidez de un pool de Raydium", color: "#00C2FF", icon: Droplets,
     defaultParams: { poolId: "", mintA: "", mintB: "", metric: "price", condition: "below", value: 0 }
   },
   {
-    type: "schedule", kind: "trigger", name: "Schedule", description: "Run periodically", color: "#FFB020", icon: Clock,
+    type: "schedule", kind: "trigger", name: "Schedule", description: "Ejecuta el flujo cada cierto intervalo", color: "#FFB020", icon: Clock,
     defaultParams: { every: "15m" }
   },
   {
-    type: "webhook", kind: "trigger", name: "Webhook In", description: "HTTP entry point", color: "#D85A6A", icon: Webhook,
+    type: "webhook", kind: "trigger", name: "Webhook In", description: "Punto de entrada HTTP para eventos externos", color: "#D85A6A", icon: Webhook,
     defaultParams: { path: "/incoming" }
   },
 ];
 
 export const STEP_MODULES: ModuleDef[] = [
   {
-    type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Send SOL / SPL", color: "#9945FF", icon: Send,
+    type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Envía SOL o tokens SPL desde la wallet", color: "#9945FF", icon: Send,
     defaultParams: { to: "", amount: 1, asset: "USDC", vaultNodeKey: "" }
   },
   {
-    type: "send_alert", kind: "step", name: "Alert", description: "Notify user", color: "#F59E0B", icon: Bell,
+    type: "send_alert", kind: "step", name: "Alert", description: "Notifica al usuario por tus canales", color: "#F59E0B", icon: Bell,
     defaultParams: {
       channel: "app",
       title: "Alerta de Solana Workflow",
@@ -87,7 +87,7 @@ export const STEP_MODULES: ModuleDef[] = [
     }
   },
   {
-    type: "swap", kind: "step", name: "Intercambio de tokens", description: "Swap con proveedor seleccionable", color: "#22D3EE", icon: ArrowLeftRight,
+    type: "swap", kind: "step", name: "Swap", description: "Intercambio de tokens con proveedor seleccionable", color: "#22D3EE", icon: ArrowLeftRight,
     defaultParams: {
       from: "USDC",
       to: "SOL",
@@ -102,19 +102,19 @@ export const STEP_MODULES: ModuleDef[] = [
     }
   },
   {
-    type: "http_request", kind: "step", name: "HTTP Request", description: "Call an API", color: "#2196F3", icon: Globe,
+    type: "http_request", kind: "step", name: "HTTP Request", description: "Llama a una API externa", color: "#2196F3", icon: Globe,
     defaultParams: { method: "POST", url: "", body: {} }
   },
   {
-    type: "ai_decision", kind: "step", name: "AI Agent", description: "LLM reasoning", color: "#10A37F", icon: Sparkles,
+    type: "ai_decision", kind: "step", name: "AI Agent", description: "Razonamiento del AI Agent con LLM", color: "#10A37F", icon: Sparkles,
     defaultParams: { prompt: "Analyze the data and decide next action." }
   },
   {
-    type: "dexscreener_lookup", kind: "step", name: "DexScreener Lookup", description: "Fetch pair data", color: "#FF6B6B", icon: Braces,
+    type: "dexscreener_lookup", kind: "step", name: "DexScreener Lookup", description: "Consulta datos de un par de DEX", color: "#FF6B6B", icon: Braces,
     defaultParams: { pairAddress: "" }
   },
   {
-    type: "raydium_lookup", kind: "step", name: "Raydium Pool Lookup", description: "Precio/liquidez del pool", color: "#00C2FF", icon: Droplets,
+    type: "raydium_lookup", kind: "step", name: "Raydium Pool Lookup", description: "Consulta precio y liquidez del pool", color: "#00C2FF", icon: Droplets,
     defaultParams: { poolId: "", mintA: "", mintB: "" }
   },
   {
@@ -122,7 +122,7 @@ export const STEP_MODULES: ModuleDef[] = [
     defaultParams: { positionId: "", metric: "unclaimedUsd", condition: "above", value: 0 }
   },
   {
-    type: "harvest_rewards", kind: "step", name: "Harvest Rewards", description: "Cosecha fees/rewards de CLMM", color: "#22C55E", icon: Gift,
+    type: "harvest_rewards", kind: "step", name: "Harvest Rewards", description: "Cosecha fees y rewards de CLMM", color: "#22C55E", icon: Gift,
     defaultParams: { positionId: "", action: "collect" }
   },
 ];
