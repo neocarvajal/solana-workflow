@@ -286,15 +286,6 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     },
     { key: "amount", label: "Monto", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
     { key: "slippage", label: "Slippage máximo (%)", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
-    {
-      key: "provider", label: "Proveedor de swap", type: "select",
-      description: "Automático usa Jupiter en mainnet y Raydium en devnet. En devnet, si no hay ruta, se simula.",
-      options: [
-        { value: "auto", label: "Automático (por red)" },
-        { value: "jupiter", label: "Jupiter (mainnet)" },
-        { value: "raydium", label: "Raydium (mainnet/devnet)" },
-      ]
-    },
   ],
 
   http_request: [
@@ -357,6 +348,30 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
   ],
 };
 
+/* ── Swap provider cards ─────────────────────────────────────── */
+const SWAP_PROVIDERS = [
+  { id: "auto", label: "Automático", short: "A", accent: "#22D3EE", networks: "Según la red" },
+  { id: "jupiter", label: "Jupiter", short: "J", accent: "#19FB9B", networks: "Mainnet" },
+  { id: "raydium", label: "Raydium", short: "R", accent: "#7C5CFF", networks: "Mainnet + Devnet" },
+] as const;
+
+function swapProviderHint(provider: string, cluster: string): string {
+  const mainnet = cluster === "mainnet-beta";
+  if (provider === "jupiter") {
+    return mainnet
+      ? "Jupiter cotiza y ejecuta en mainnet. Ideal para pares con mucha liquidez."
+      : "Jupiter solo opera en mainnet. En esta red el swap se simula para no romper el flujo.";
+  }
+  if (provider === "raydium") {
+    return mainnet
+      ? "Raydium cotiza y ejecuta en mainnet. Si el par no tiene ruta, el swap se marca como simulado."
+      : "Raydium opera en devnet. Si no hay pool/ruta para el par, el swap se simula.";
+  }
+  return mainnet
+    ? "Automático usa Jupiter en mainnet."
+    : "Automático usa Raydium en devnet. Si no hay ruta/liquidez, el swap se simula.";
+}
+
 /* ── Component ───────────────────────────────────────────────── */
 const NodeSettingsModal: React.FC<{
   node: FlowNode;
@@ -368,6 +383,7 @@ const NodeSettingsModal: React.FC<{
   const vaultReady = useVaultReady();
   const { publicKey } = useWallet();
   const ownerWallet = publicKey?.toBase58() || "";
+  const cluster = useCluster();
 
   const mergeParams = (nodeParams: any) => {
     const defaults = node.module.defaultParams || {};
@@ -860,6 +876,56 @@ const NodeSettingsModal: React.FC<{
                   ? `Se activa en cada comprobación y reporta el precio actual de ${params.asset || "el token"}.`
                   : `Se activa si ${params.asset || "el token"} está ${params.condition === "above" ? "por encima" : "por debajo"} de $${params.value ?? 0}.`}
             </p>
+          )}
+
+          {node.module.type === "swap" && (
+            <section className="mt-5 rounded-xl border border-border/40 bg-muted/20 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Proveedor de swap
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Elige con qué servicio opera este nodo. Se guarda en el nodo, así que puedes tener
+                    distintos proveedores por workflow.
+                  </p>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-1 text-[10px] font-medium text-primary">
+                  {cluster === "mainnet-beta" ? "Mainnet" : cluster === "devnet" ? "Devnet" : "Testnet"}
+                </span>
+              </div>
+
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {SWAP_PROVIDERS.map((provider) => {
+                  const selected = String(params.provider || "auto") === provider.id;
+                  return (
+                    <button
+                      key={provider.id}
+                      type="button"
+                      onClick={() => handleChange("provider", provider.id)}
+                      aria-pressed={selected}
+                      className={`flex flex-col items-center gap-1 rounded-lg border-2 px-2 py-2.5 text-center transition-all ${
+                        selected ? "bg-background shadow-sm" : "border-border/40 bg-background/40 hover:border-border"
+                      }`}
+                      style={selected ? { borderColor: provider.accent } : undefined}
+                    >
+                      <span
+                        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold text-black"
+                        style={{ backgroundColor: provider.accent }}
+                      >
+                        {provider.short}
+                      </span>
+                      <span className="text-xs font-semibold text-foreground">{provider.label}</span>
+                      <span className="text-[10px] leading-tight text-muted-foreground">{provider.networks}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="mt-2 rounded-lg border border-border/40 bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+                {swapProviderHint(String(params.provider || "auto"), cluster)}
+              </p>
+            </section>
           )}
 
           {node.module.type === "send_alert" && params.channel === "email" && (

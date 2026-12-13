@@ -87,7 +87,7 @@ export const STEP_MODULES: ModuleDef[] = [
     }
   },
   {
-    type: "swap", kind: "step", name: "Swap Jupiter", description: "Intercambio de tokens", color: "#22D3EE", icon: ArrowLeftRight,
+    type: "swap", kind: "step", name: "Intercambio de tokens", description: "Swap con proveedor seleccionable", color: "#22D3EE", icon: ArrowLeftRight,
     defaultParams: {
       from: "USDC",
       to: "SOL",
