@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, Braces, Clock, Globe, LineChart, Send,
+  Activity, Bell, Braces, Clock, Droplets, Gift, Globe, LineChart, Send,
   Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
 } from "lucide-react";
 
@@ -14,10 +14,12 @@ import {
 } from "@/lib/workflowStore";
 import { scheduleToSeconds, type ExecutionMode } from "@/lib/schedule";
 
-export type TriggerType = "price_monitor" | "schedule" | "webhook" | "dexscreener_pair";
+export type TriggerType =
+  | "price_monitor" | "schedule" | "webhook" | "dexscreener_pair" | "raydium_pool";
 export type StepType =
   | "send_transaction" | "send_alert" | "http_request"
-  | "ai_decision" | "dexscreener_lookup" | "swap";
+  | "ai_decision" | "dexscreener_lookup" | "swap"
+  | "raydium_lookup" | "clmm_position" | "harvest_rewards";
 
 export interface Workflow {
   name: string;
@@ -47,6 +49,10 @@ export const TRIGGER_MODULES: ModuleDef[] = [
   {
     type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Watch a pair", color: "#FF6B6B", icon: Activity,
     defaultParams: { pairAddress: "", metric: "price", condition: "above", value: 0 }
+  },
+  {
+    type: "raydium_pool", kind: "trigger", name: "Raydium Pool", description: "Precio/liquidez de un pool", color: "#00C2FF", icon: Droplets,
+    defaultParams: { poolId: "", mintA: "", mintB: "", metric: "price", condition: "below", value: 0 }
   },
   {
     type: "schedule", kind: "trigger", name: "Schedule", description: "Run periodically", color: "#FFB020", icon: Clock,
@@ -87,6 +93,7 @@ export const STEP_MODULES: ModuleDef[] = [
       to: "SOL",
       amount: 1,
       slippage: 1,
+      provider: "auto",
       // Optional extra price gate (normally the Price Monitor trigger handles this).
       priceAsset: "",
       priceCondition: "",
@@ -105,6 +112,18 @@ export const STEP_MODULES: ModuleDef[] = [
   {
     type: "dexscreener_lookup", kind: "step", name: "DexScreener Lookup", description: "Fetch pair data", color: "#FF6B6B", icon: Braces,
     defaultParams: { pairAddress: "" }
+  },
+  {
+    type: "raydium_lookup", kind: "step", name: "Raydium Pool Lookup", description: "Precio/liquidez del pool", color: "#00C2FF", icon: Droplets,
+    defaultParams: { poolId: "", mintA: "", mintB: "" }
+  },
+  {
+    type: "clmm_position", kind: "step", name: "CLMM Position", description: "Monitorea una posición CLMM", color: "#8B5CF6", icon: Activity,
+    defaultParams: { positionId: "", metric: "unclaimedUsd", condition: "above", value: 0 }
+  },
+  {
+    type: "harvest_rewards", kind: "step", name: "Harvest Rewards", description: "Cosecha fees/rewards de CLMM", color: "#22C55E", icon: Gift,
+    defaultParams: { positionId: "", action: "collect" }
   },
 ];
 

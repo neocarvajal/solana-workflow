@@ -153,6 +153,31 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     { key: "value", label: "Threshold", type: "number", placeholder: "0" },
   ],
 
+  raydium_pool: [
+    { key: "poolId", label: "Pool ID (Raydium)", type: "text", placeholder: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2", description: "ID del pool en Raydium. Si no lo sabes, usa mintA + mintB." },
+    { key: "mintA", label: "Mint A (opcional)", type: "text", placeholder: "So11111111111111111111111111111111111111112", description: "Se usa solo si no hay Pool ID." },
+    { key: "mintB", label: "Mint B (opcional)", type: "text", placeholder: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", description: "Se usa solo si no hay Pool ID." },
+    {
+      key: "metric", label: "Métrica", type: "select",
+      options: [
+        { value: "price", label: "Precio del pool" },
+        { value: "tvl", label: "Liquidez (TVL)" },
+        { value: "volume24h", label: "Volumen 24h" },
+        { value: "fee24h", label: "Fees 24h" },
+        { value: "apr", label: "APR 24h" },
+      ]
+    },
+    {
+      key: "condition", label: "Condición", type: "select",
+      options: [
+        { value: "below", label: "Por debajo de" },
+        { value: "above", label: "Por encima de" },
+        { value: "price", label: "En cada comprobación" },
+      ]
+    },
+    { key: "value", label: "Umbral", type: "number", placeholder: "0" },
+  ],
+
   schedule: [
     {
       key: "every", label: "Run Every", type: "select", description: "How often the workflow runs. Match the global execution frequency when publishing on-chain.",
@@ -261,6 +286,15 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     },
     { key: "amount", label: "Monto", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
     { key: "slippage", label: "Slippage máximo (%)", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
+    {
+      key: "provider", label: "Proveedor de swap", type: "select",
+      description: "Automático usa Jupiter en mainnet y Raydium en devnet. En devnet, si no hay ruta, se simula.",
+      options: [
+        { value: "auto", label: "Automático (por red)" },
+        { value: "jupiter", label: "Jupiter (mainnet)" },
+        { value: "raydium", label: "Raydium (mainnet/devnet)" },
+      ]
+    },
   ],
 
   http_request: [
@@ -291,6 +325,35 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
         { value: "search", label: "Search — /dex/search/?q=:query" },
       ]
     },
+  ],
+
+  raydium_lookup: [
+    { key: "poolId", label: "Pool ID (Raydium)", type: "text", placeholder: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2", description: "ID del pool a consultar (se registra en los logs)." },
+    { key: "mintA", label: "Mint A (opcional)", type: "text", placeholder: "So11111111111111111111111111111111111111112" },
+    { key: "mintB", label: "Mint B (opcional)", type: "text", placeholder: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
+  ],
+
+  clmm_position: [
+    { key: "positionId", label: "Position ID", type: "text", placeholder: "ID de la posición CLMM", description: "Cuenta de la posición en Raydium CLMM." },
+    {
+      key: "metric", label: "Métrica", type: "select",
+      options: [
+        { value: "unclaimedUsd", label: "Fees/rewards sin reclamar (USD)" },
+        { value: "usdValue", label: "Valor de la posición (USD)" },
+      ]
+    },
+    {
+      key: "condition", label: "Condición", type: "select",
+      options: [
+        { value: "above", label: "Por encima de" },
+        { value: "below", label: "Por debajo de" },
+      ]
+    },
+    { key: "value", label: "Umbral", type: "number", placeholder: "0" },
+  ],
+
+  harvest_rewards: [
+    { key: "positionId", label: "Position ID", type: "text", placeholder: "ID de la posición CLMM", description: "El keeper detecta los fees/rewards y deja el enlace para firmar la cosecha." },
   ],
 };
 
@@ -348,7 +411,10 @@ const NodeSettingsModal: React.FC<{
     const idx = nodes.findIndex((n) => n.id === node.id);
     const before = idx >= 0 ? nodes.slice(0, idx) : nodes;
     const trigger = before.find((n) => n.module.kind === "trigger");
-    const hasPriceTrigger = trigger?.module.type === "price_monitor" || trigger?.module.type === "dexscreener_pair";
+    const hasPriceTrigger =
+      trigger?.module.type === "price_monitor" ||
+      trigger?.module.type === "dexscreener_pair" ||
+      trigger?.module.type === "raydium_pool";
     const hasTxStep = before.some((n) => n.module.type === "send_transaction" || n.module.type === "swap");
     return ALERT_MESSAGE_VARIABLES.filter((v) => {
       if (v.group === "tx") return hasTxStep;

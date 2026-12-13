@@ -507,41 +507,89 @@ const BottomToolbar: React.FC = () => {
 
               const fromLabel = String(from || "").slice(0, 6);
               const toLabel = String(to || "").slice(0, 6);
+              const cluster = getCluster();
+              const provider = String(node.params.provider || "auto");
+              const slippageBps = Math.max(
+                1,
+                Math.round(Number(node.params.slippage || 1) * 100),
+              );
 
-              // Jupiter Swap API es mainnet. En devnet/testnet simulamos el swap
-              // para poder probar el flujo sin liquidez real.
-              if (!isMainnet(getCluster())) {
-                toast.info("Simulando swap en devnet (Jupiter solo está disponible en mainnet)…");
-                await new Promise((r) => setTimeout(r, 1200));
-                desc = `[Simulado devnet] Swap de ${amount} ${fromLabel}... a ${toLabel}...`;
+              toast.info("Preparando swap…");
+
+              const { data: swapOrder, error: swapOrderError } = await supabase.functions.invoke("simulate-swap", {
+                body: {
+                  owner: publicKey?.toBase58(),
+                  cluster,
+                  params: {
+                    fromMint: from,
+                    toMint: to,
+                    amount: amount,
+                    slippageBps,
+                    provider,
+                  },
+                },
+              });
+              if (swapOrderError) {
+                throw new Error(swapOrderError.message || "No se pudo inicializar la orden de swap");
+              }
+              const swapError = swapOrder?.error;
+              if (swapError) throw new Error(String(swapError));
+
+              // Devnet (o par sin ruta): el proveedor no puede cotizar y el
+              // servidor devuelve `simulated` para no romper el flujo.
+              if (swapOrder?.simulated) {
+                toast.info("Simulando swap (el proveedor no tiene ruta en esta red)…");
+                await new Promise((r) => setTimeout(r, 900));
+                const reason = swapOrder.reason || swapOrder.detail || "sin ruta disponible";
+                desc = `[Simulado ${swapOrder.provider || "swap"}] Swap de ${amount} ${fromLabel}... a ${toLabel}... (${reason})`;
                 stepSignature = null;
                 simulatedTxSnapshot = { signature: null, actionType: "swap_simulated" };
                 setLastTxData(simulatedTxSnapshot);
-                toast.success("Swap simulado correctamente (devnet)", { description: desc });
-              } else {
-                toast.info("Preparando swap…");
-
-                // 1. Llamar a tu Edge Function para obtener el "Order" (Jupiter v2)
-                const { data: swapOrder, error: swapOrderError } = await supabase.functions.invoke("simulate-swap", {
-                  body: {
-                    owner: publicKey?.toBase58(),
-                    params: { fromMint: from, toMint: to, amount: amount }
-                  }
-                });
-                if (swapOrderError) {
-                  throw new Error(swapOrderError.message || "No se pudo inicializar la orden de swap");
+                toast.success("Swap simulado correctamente", { description: desc });
+              } else if (swapOrder?.provider === "raydium") {
+                const transactions: string[] = Array.isArray(swapOrder.transactions)
+                  ? swapOrder.transactions
+                  : swapOrder.transaction
+                    ? [swapOrder.transaction]
+                    : [];
+                if (transactions.length === 0) {
+                  throw new Error("Raydium no devolvió una transacción válida");
                 }
+                if (!wallet.signTransaction) {
+                  throw new Error("La wallet conectada no soporta firmar transacciones para swap.");
+                }
+
+                toast.info("Firmando y enviando swap vía Raydium…");
+                let lastSignature: string | null = null;
+
+                for (const base64Tx of transactions) {
+                  const tx = VersionedTransaction.deserialize(Buffer.from(base64Tx, "base64"));
+                  const signedTx = await wallet.signTransaction(tx).catch((err: any) => {
+                    if (err?.name === "WalletSignTransactionError" || err?.message?.toLowerCase?.().includes("reject")) {
+                      throw new Error("Cancelado por el usuario");
+                    }
+                    throw err;
+                  });
+                  lastSignature = await connection.sendRawTransaction(signedTx.serialize(), {
+                    skipPreflight: false,
+                    maxRetries: 3,
+                  });
+                  await confirmTransactionOverHttp(connection, lastSignature);
+                }
+
+                desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}... vía Raydium`;
+                stepSignature = lastSignature;
+                simulatedTxSnapshot = { signature: lastSignature, actionType: "swap" };
+                setLastTxData(simulatedTxSnapshot);
+              } else {
                 const transaction = swapOrder?.transaction;
                 const requestId = swapOrder?.requestId;
-                const swapError = swapOrder?.error;
-                if (swapError) throw new Error(String(swapError));
                 if (!transaction || !requestId) throw new Error("No se pudo inicializar la orden de swap");
 
-                // 2. Deserializar la VersionedTransaction (v0)
-                const swapTxBuffer = Buffer.from(transaction, "base64");
-                const tx = VersionedTransaction.deserialize(swapTxBuffer);
+                // Deserializar la VersionedTransaction (v0)
+                const tx = VersionedTransaction.deserialize(Buffer.from(transaction, "base64"));
 
-                // 3. Firmar (no enviar a la red; Jupiter execute la aterriza)
+                // Firmar (no enviar a la red; Jupiter execute la aterriza)
                 if (!wallet.signTransaction) {
                   throw new Error("La wallet conectada no soporta firmar transacciones para swap.");
                 }
@@ -552,7 +600,7 @@ const BottomToolbar: React.FC = () => {
                   throw err;
                 });
 
-                // 4. Ejecución gestionada por Jupiter (Managed Landing)
+                // Ejecución gestionada por Jupiter (Managed Landing)
                 toast.info("Ejecutando swap vía Jupiter…");
 
                 const jupiterApiKey = process.env.NEXT_PUBLIC_JUPITER_API || process.env.NEXT_PUBLIC_JUPITER_API_KEY || "";
@@ -578,8 +626,7 @@ const BottomToolbar: React.FC = () => {
                   throw new Error(`Falló la ejecución: ${msg}`);
                 }
 
-                // 5. Éxito
-                desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}...`;
+                desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}... vía Jupiter`;
                 if (executeResult.signature) {
                   stepSignature = executeResult.signature;
                   notifyTxSuccess("Swap completado correctamente", executeResult.signature, {

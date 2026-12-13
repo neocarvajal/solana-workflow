@@ -32,6 +32,48 @@ async function getDexPair(addr: string) {
   return await r.json();
 }
 
+function raydiumApiHost(cluster: string): string {
+  return cluster === "mainnet-beta"
+    ? "https://api-v3.raydium.io"
+    : "https://api-v3-devnet.raydium.io";
+}
+
+function raydiumPositionHost(cluster: string): string {
+  return cluster === "mainnet-beta"
+    ? "https://dynamic-ipfs.raydium.io"
+    : "https://dynamic-ipfs-devnet.raydium.io";
+}
+
+async function getRaydiumPool(cluster: string, poolId: string): Promise<any | null> {
+  if (!poolId) return null;
+  const host = raydiumApiHost(cluster);
+  const res = await fetch(`${host}/pools/info/ids?ids=${encodeURIComponent(poolId)}`);
+  if (!res.ok) return null;
+  const body = await res.json().catch(() => null);
+  const data = Array.isArray(body?.data) ? body.data : body?.data?.data;
+  return Array.isArray(data) ? data[0] || null : null;
+}
+
+async function getRaydiumPosition(cluster: string, positionId: string): Promise<any | null> {
+  if (!positionId) return null;
+  const host = raydiumPositionHost(cluster);
+  const res = await fetch(`${host}/clmm/position?id=${encodeURIComponent(positionId)}`);
+  if (!res.ok) return null;
+  return await res.json().catch(() => null);
+}
+
+function raydiumPoolValue(pool: any, metric: string): number | null {
+  if (!pool) return null;
+  const raw =
+    metric === "tvl" ? pool.tvl
+      : metric === "volume24h" ? (pool?.day?.volumeQuote ?? pool?.day?.volume)
+        : metric === "fee24h" ? pool?.day?.volumeFee
+          : metric === "apr" ? pool?.day?.apr
+            : pool.price;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
 /** Same explorer URL format used by the client (src/lib/solana.ts). */
 function solanaExplorerTxUrl(signature: string, cluster?: string): string {
   const activeCluster = (cluster || "devnet").trim();
@@ -136,6 +178,37 @@ Deno.serve(async (req) => {
       logs.push({ step: "trigger", type: t.type, metric, val });
       if (!isNaN(val)) {
         triggered = t.params.condition === "above" ? val > t.params.value : val < t.params.value;
+      }
+    } else if (t.type === "raydium_pool") {
+      const poolId = String(t.params.poolId || "").trim();
+      const metric = String(t.params.metric || "price");
+      const condition = String(t.params.condition || "below");
+      const threshold = Number(t.params.value);
+      const pool = await getRaydiumPool(cluster, poolId);
+      const value = raydiumPoolValue(pool, metric);
+      const symbolA = String(pool?.mintA?.symbol || "TOKEN_A");
+      const symbolB = String(pool?.mintB?.symbol || "TOKEN_B");
+      triggerData = {
+        asset: `${symbolA}/${symbolB}`,
+        poolId,
+        pair: `${symbolA}/${symbolB}`,
+        metric,
+        price: typeof pool?.price === "number" ? pool.price : null,
+        tvl: typeof pool?.tvl === "number" ? pool.tvl : null,
+        volume24h: Number(pool?.day?.volumeQuote) || null,
+        fee24h: Number(pool?.day?.volumeFee) || null,
+        apr: Number(pool?.day?.apr) || null,
+        value,
+        condition,
+        threshold: Number.isFinite(threshold) ? threshold : null,
+      };
+      logs.push({ step: "trigger", type: t.type, poolId, metric, value, condition });
+      if (value !== null) {
+        triggered = condition === "price"
+          ? true
+          : condition === "above"
+            ? value > threshold
+            : value < threshold;
       }
     } else {
       // schedule / webhook → assume triggered when invoked manually
@@ -569,6 +642,57 @@ Deno.serve(async (req) => {
           } else if (step.type === "dexscreener_lookup") {
             const data = await getDexPair(step.params.pairAddress);
             logs.push({ step: "dexscreener_lookup", pair: data?.pairs?.[0]?.baseToken });
+          } else if (step.type === "raydium_lookup") {
+            const poolId = String(step.params.poolId || "").trim();
+            const pool = await getRaydiumPool(cluster, poolId);
+            const symbolA = String(pool?.mintA?.symbol || "TOKEN_A");
+            const symbolB = String(pool?.mintB?.symbol || "TOKEN_B");
+            logs.push({
+              step: "raydium_lookup",
+              poolId,
+              pair: `${symbolA}/${symbolB}`,
+              price: raydiumPoolValue(pool, "price"),
+              tvl: raydiumPoolValue(pool, "tvl"),
+              volume24h: raydiumPoolValue(pool, "volume24h"),
+              fee24h: raydiumPoolValue(pool, "fee24h"),
+              apr: raydiumPoolValue(pool, "apr"),
+            });
+          } else if (step.type === "clmm_position") {
+            const positionId = String(step.params.positionId || "").trim();
+            const position = await getRaydiumPosition(cluster, positionId);
+            const info = position?.positionInfo;
+            const pool = position?.poolInfo;
+            const unclaimedUsd = Number(info?.unclaimedFee?.usdValue);
+            const threshold = Number(step.params.value);
+            const condition = String(step.params.condition || "above");
+            const metricValue = Number.isFinite(unclaimedUsd) ? unclaimedUsd : 0;
+            const passed = condition === "above" ? metricValue >= threshold : metricValue <= threshold;
+            logs.push({
+              step: "clmm_position",
+              positionId,
+              poolId: pool?.id,
+              pair: pool ? `${pool?.mintA?.symbol || "?"}/${pool?.mintB?.symbol || "?"}` : undefined,
+              inRange: typeof info?.inRange === "boolean" ? info.inRange : undefined,
+              unclaimedUsd: Number.isFinite(unclaimedUsd) ? unclaimedUsd : null,
+              usdValue: Number(info?.usdValue) || null,
+              condition,
+              threshold: Number.isFinite(threshold) ? threshold : null,
+              passed,
+            });
+          } else if (step.type === "harvest_rewards") {
+            const positionId = String(step.params.positionId || "").trim();
+            const position = await getRaydiumPosition(cluster, positionId);
+            const info = position?.positionInfo;
+            const unclaimedUsd = Number(info?.unclaimedFee?.usdValue);
+            logs.push({
+              step: "harvest_rewards",
+              positionId,
+              unclaimedUsd: Number.isFinite(unclaimedUsd) ? unclaimedUsd : null,
+              note:
+                "La cosecha real requiere una firma de la wallet dueña de la posición. " +
+                "Abre Raydium Portfolio para completarla.",
+              url: "https://raydium.io/portfolio",
+            });
           } else if (step.type === "ai_decision") {
             logs.push({ step: "ai_decision", prompt: step.params.prompt, note: "Pendiente: conectar con el gateway de IA." });
           } else {
