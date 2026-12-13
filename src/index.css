@@ -320,7 +320,12 @@
   border-width: 2px;
   border-style: solid;
   cursor: pointer;
-  transition: all 0.2s ease;
+  /* Solo animamos color/transform/box-shadow. `left`/`top` deben actualizarse
+     al instante para que la cruz siga el punto medio mientras se arrastra un
+     nodo (con `all` la transición se reiniciaba en cada frame y la cruz
+     quedaba "congelada" hasta soltar). */
+  transition: transform 0.2s ease, background-color 0.2s ease,
+    border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .add-between-btn:hover {
@@ -344,7 +349,8 @@
   border-width: 2px;
   border-style: dashed;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: transform 0.2s ease, border-color 0.2s ease,
+    color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .add-end-btn:hover {
