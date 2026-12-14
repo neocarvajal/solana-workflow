@@ -46,4 +46,20 @@ pub enum VaultError {
     InvalidVaultDestination,
     #[msg("Arithmetic overflow")]
     MathOverflow,
+    #[msg("The swap program is not an allowlisted Raydium router")]
+    InvalidSwapProgram,
+    #[msg("The swap route payload is empty or malformed")]
+    InvalidSwapRoute,
+    #[msg("The vault token account does not belong to the policy asset")]
+    InvalidVaultTokenAccount,
+    #[msg("The swap output token account does not belong to the destination")]
+    InvalidOutputTokenAccount,
+    #[msg("The swap did not spend exactly the requested input amount")]
+    SwapAmountMismatch,
+    #[msg("The swap produced less than the minimum output amount")]
+    SlippageExceeded,
+    #[msg("Native SOL cannot be both the input and output of a swap")]
+    NativeSwapNotSupported,
+    #[msg("The vault is not the signer of the swap input")]
+    InvalidSwapSigner,
 }

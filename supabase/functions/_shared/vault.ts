@@ -278,3 +278,82 @@ export async function buildExecuteTransferSplInstruction(args: {
     ]),
   });
 }
+
+export type SwapCpiPayload = {
+  /** Indexes into the remaining accounts of the parent instruction. */
+  accountIndexes: number[];
+  /** Raw instruction data forwarded to the Raydium router. */
+  data: Uint8Array;
+};
+
+function encodeBytes(values: Uint8Array): Buffer {
+  const out = Buffer.alloc(4 + values.length);
+  out.writeUInt32LE(values.length, 0);
+  Buffer.from(values).copy(out, 4);
+  return out;
+}
+
+/**
+ * Builds `execute_swap`. The Raydium route is forwarded as CPI payloads and
+ * the vault PDA is the only signer the program grants.
+ */
+export async function buildExecuteSwapInstruction(args: {
+  policy: PublicKey;
+  vault: PublicKey;
+  destination: PublicKey;
+  vaultInputAta: PublicKey;
+  vaultOutputAta: PublicKey;
+  destinationOutputAta: PublicKey;
+  outputMint: PublicKey;
+  swapProgram: PublicKey;
+  crank: PublicKey;
+  amountIn: number | bigint;
+  minAmountOut: number | bigint;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  cpis: SwapCpiPayload[];
+  remainingAccounts: { pubkey: PublicKey; isWritable: boolean }[];
+}): Promise<TransactionInstruction> {
+  const discriminator = (await sha256("global:execute_swap")).subarray(0, 8);
+  const cpiBuffers: Buffer[] = [];
+  for (const cpi of args.cpis) {
+    cpiBuffers.push(encodeBytes(Uint8Array.from(cpi.accountIndexes)));
+    cpiBuffers.push(encodeBytes(cpi.data));
+  }
+  const cpiCount = Buffer.alloc(4);
+  cpiCount.writeUInt32LE(args.cpis.length, 0);
+
+  const data = Buffer.concat([
+    Buffer.from(discriminator),
+    encodeU64(args.amountIn),
+    encodeU64(args.minAmountOut),
+    Buffer.from([args.inputIsNative ? 1 : 0, args.outputIsNative ? 1 : 0]),
+    cpiCount,
+    ...cpiBuffers,
+  ]);
+
+  const keys = [
+    { pubkey: args.policy, isSigner: false, isWritable: true },
+    { pubkey: args.vault, isSigner: false, isWritable: true },
+    { pubkey: args.destination, isSigner: false, isWritable: true },
+    { pubkey: args.vaultInputAta, isSigner: false, isWritable: true },
+    { pubkey: args.vaultOutputAta, isSigner: false, isWritable: true },
+    { pubkey: args.destinationOutputAta, isSigner: false, isWritable: true },
+    { pubkey: args.outputMint, isSigner: false, isWritable: false },
+    { pubkey: args.swapProgram, isSigner: false, isWritable: false },
+    { pubkey: args.crank, isSigner: true, isWritable: true },
+    { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ...args.remainingAccounts.map((account) => ({
+      pubkey: account.pubkey,
+      isSigner: false,
+      isWritable: account.isWritable,
+    })),
+  ];
+
+  return new TransactionInstruction({
+    programId: VAULT_PROGRAM_ID,
+    keys,
+    data,
+  });
+}

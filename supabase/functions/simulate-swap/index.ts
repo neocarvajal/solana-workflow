@@ -1,4 +1,6 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
+import { PublicKey } from "npm:@solana/web3.js@1.99.0";
+import { getAssociatedTokenAddressSync } from "npm:@solana/spl-token@0.4.9";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -70,6 +72,12 @@ function resolveToken(
     if (known) return known;
   } else if (symbol === "SOL" || symbol === "WSOL") {
     return { mint: WRAPPED_SOL, decimals: 9 };
+  } else if (symbol === "USDC") {
+    // Devnet test USDC mint used by the vault registry and Raydium test pools.
+    return {
+      mint: "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+      decimals: 6,
+    };
   }
 
   // Si ya es un mint con formato base58 válido, no conocemos sus decimales.
@@ -91,9 +99,13 @@ async function quoteAndBuildRaydium(args: {
   outputMint: string;
   amountAtomic: number;
   slippageBps: number;
+  inputAccount?: string;
+  outputAccount?: string;
 }) {
   const { cluster, owner, inputMint, outputMint, amountAtomic, slippageBps } = args;
   const host = raydiumHost(cluster);
+  const inputIsNative = inputMint === WRAPPED_SOL;
+  const outputIsNative = outputMint === WRAPPED_SOL;
 
   const quoteUrl = `${host}/compute/swap-base-in?` + new URLSearchParams({
     inputMint,
@@ -121,12 +133,19 @@ async function quoteAndBuildRaydium(args: {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      computeUnitPriceMicroLamports: "50000",
-      swapResponse: quote.data,
+      computeUnitPriceMicroLamports: "100000",
+      // Raydium expects the whole compute envelope, not just `.data`.
+      swapResponse: quote,
       txVersion: "V0",
       wallet: owner,
-      wrapSol: true,
-      unwrapSol: true,
+      wrapSol: inputIsNative,
+      unwrapSol: outputIsNative,
+      ...(inputIsNative || !args.inputAccount
+        ? {}
+        : { inputAccount: args.inputAccount }),
+      ...(outputIsNative || !args.outputAccount
+        ? {}
+        : { outputAccount: args.outputAccount }),
     }),
   });
 
@@ -310,7 +329,31 @@ serve(async (req) => {
       });
     }
 
-    // Raydium Trade API (mainnet o devnet).
+    // Raydium Trade API (mainnet o devnet). Non-native inputs/outputs need the
+    // wallet's associated token account; the Trade API rejects routes without it.
+    let inputAccount: string | undefined;
+    let outputAccount: string | undefined;
+    try {
+      if (input.mint !== WRAPPED_SOL) {
+        inputAccount = params.inputAccount ||
+          getAssociatedTokenAddressSync(
+            new PublicKey(input.mint),
+            new PublicKey(owner),
+            true,
+          ).toBase58();
+      }
+      if (output.mint !== WRAPPED_SOL) {
+        outputAccount = params.outputAccount ||
+          getAssociatedTokenAddressSync(
+            new PublicKey(output.mint),
+            new PublicKey(owner),
+            true,
+          ).toBase58();
+      }
+    } catch {
+      // Invalid mint/owner combinations fall through to the API error.
+    }
+
     const built = await quoteAndBuildRaydium({
       cluster,
       owner,
@@ -318,6 +361,8 @@ serve(async (req) => {
       outputMint: output.mint,
       amountAtomic,
       slippageBps,
+      inputAccount,
+      outputAccount,
     });
 
     if (!built.ok) {

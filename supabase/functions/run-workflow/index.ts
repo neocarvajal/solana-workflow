@@ -485,18 +485,29 @@ Deno.serve(async (req) => {
                 } else if (amountBaseUnits === null || !Number.isSafeInteger(amountBaseUnits) || amountBaseUnits <= 0) {
                   logs.push({ step: "swap", skipped: true, reason: "invalid_amount", executionMode, payload, note: "El monto debe ser un número positivo." });
                   blockStep(stepIndex);
+                } else if (!String(step.params.to || "").trim()) {
+                  logs.push({ step: "swap", skipped: true, reason: "swap_target_required", executionMode, payload, note: "El nodo Swap no tiene activo de destino." });
+                  blockStep(stepIndex);
                 } else if (!supabaseUrl || !serviceKey) {
                   logs.push({ step: "swap", skipped: true, reason: "vault_server_not_configured", executionMode, payload });
                   blockStep(stepIndex);
                 } else {
+                  const targetAsset = String(step.params.to || "").trim().toUpperCase();
+                  const slippagePct = Number(step.params.slippage ?? 1);
+                  const slippageBps = Number.isFinite(slippagePct)
+                    ? Math.max(1, Math.min(5000, Math.round(slippagePct * 100)))
+                    : 100;
                   const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
                     method: "POST",
                     headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceKey}` },
                     body: JSON.stringify({
+                      action: "swap",
                       owner_wallet: ownerWallet,
                       workflow_id: scopedWorkflowId,
                       asset,
+                      to: targetAsset,
                       amount_base_units: amountBaseUnits,
+                      slippage_bps: slippageBps,
                       // destination omitted: use policy destination (owner wallet for swap vault)
                     }),
                   });
@@ -505,7 +516,17 @@ Deno.serve(async (req) => {
                   if (minIntervalPending) {
                     logs.push({ step: "swap", skipped: true, reason: "vault_min_interval", status: response.status, executionMode, payload, note: "La bóveda aún está dentro de su intervalo mínimo. Se reintentará en el próximo ciclo." });
                   } else if (!response.ok || !result.ok) {
-                    logs.push({ step: "swap", executed: false, reason: "vault_execution_failed", status: response.status, error: String(result.error || "execute-vault failed"), executionMode, payload, note: typeof result.note === "string" ? result.note : undefined });
+                    logs.push({
+                      step: "swap",
+                      executed: false,
+                      reason: result.code || "vault_swap_failed",
+                      status: response.status,
+                      error: String(result.error || "execute-vault failed"),
+                      detail: typeof result.detail === "string" ? result.detail : undefined,
+                      executionMode,
+                      payload,
+                      note: typeof result.note === "string" ? result.note : undefined,
+                    });
                     blockStep(stepIndex);
                   } else {
                     vaultTransferExecuted = true;
@@ -515,18 +536,25 @@ Deno.serve(async (req) => {
                     logs.push({
                       step: "swap",
                       executed: true,
-                      mode: "vault_dca_transfer",
+                      mode: "vault_swap",
+                      provider: result.provider || "raydium",
                       signature: result.signature,
                       policy: result.policy,
                       vault: result.vault,
                       destination: result.destination,
                       asset,
-                      amount_base_units: result.amount_base_units ?? result.amount_lamports,
+                      to: result.to || targetAsset,
+                      input_mint: result.input_mint,
+                      output_mint: result.output_mint,
+                      amount_in_base_units: result.amount_in_base_units ?? result.amount_base_units,
+                      amount_base_units: result.amount_base_units,
+                      expected_amount_out: result.expected_amount_out,
+                      min_amount_out: result.min_amount_out,
                       executionMode,
                       payload,
                       note: hasPriceGate
-                        ? `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement).`
-                        : `Se ejecutó transferencia de bóveda del activo ${asset} (DCA/disbursement) desde el vault del nodo.`,
+                        ? `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó un swap real de ${asset} → ${result.to || targetAsset} desde la bóveda vía Raydium.`
+                        : `Se ejecutó un swap real de ${asset} → ${result.to || targetAsset} desde la bóveda vía Raydium.`,
                     });
                   }
                 }

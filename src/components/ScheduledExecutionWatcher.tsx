@@ -70,8 +70,14 @@ type RunLog = {
   signature?: string;
   amount_lamports?: number;
   amount_base_units?: number;
+  amount_in_base_units?: number;
+  expected_amount_out?: string;
+  min_amount_out?: string;
+  provider?: string;
   asset?: string;
+  to?: string;
   destination?: string;
+  detail?: string;
   payload?: { to?: string; amount?: number; asset?: string; from?: string };
   note?: string;
 };
@@ -186,10 +192,14 @@ function describeFinancialOutcome(logs: RunLog[], txSignature: string | null) {
           ? transfer.amount_lamports / 1_000_000_000
           : Number(transfer.payload?.amount || 0);
     const destination = shortAddress(transfer.destination || transfer.payload?.to);
-    const action = transfer.step === "swap" ? "Swap/DCA" : "Transferencia";
+    const target = String(transfer.to || "").toUpperCase();
+    const provider = transfer.provider || "Raydium";
+    const label = transfer.step === "swap" && target
+      ? `Swap de ${amount} ${asset} → ${target} (${provider})`
+      : `${transfer.step === "swap" ? "Swap" : "Transferencia"} de ${amount} ${asset}${destination ? ` a ${destination}` : ""}`;
     return {
       status: "success" as const,
-      label: `${action} de ${amount} ${asset}${destination ? ` a ${destination}` : ""}`,
+      label,
       txSignature: transfer.signature || txSignature,
     };
   }
@@ -205,8 +215,31 @@ function describeFinancialOutcome(logs: RunLog[], txSignature: string | null) {
   }
 
   if (transfer?.executed === false || transfer?.reason === "vault_execution_failed") {
+    const swapReasonNotes: Record<string, string> = {
+      swap_route_not_found: "Raydium no encontró ruta de liquidez para este par en la red actual",
+      swap_input_account_missing: "la bóveda no tiene la cuenta de token del activo de origen",
+      swap_output_account_missing: "falta la cuenta de token del activo de destino",
+      swap_transaction_too_large: "la ruta necesita demasiadas cuentas para una transacción atómica",
+      swap_target_required: "el nodo Swap no tiene activo de destino",
+      swap_same_asset: "el activo de origen y el de destino son iguales",
+      swap_route_signer_mismatch: "la ruta de Raydium no permite firmar con la bóveda",
+      swap_unexpected_signer: "la ruta de Raydium requiere una firma adicional",
+      swap_invalid_router: "el router de Raydium no está permitido por el programa",
+      swap_unsupported_route: "la ruta de Raydium usa un formato no soportado",
+      swap_lookup_table_missing: "la tabla de direcciones de Raydium no está disponible en el RPC",
+      insufficient_vault_balance: "la bóveda no tiene saldo suficiente del activo de origen",
+      vault_token_account_missing: "la bóveda no tiene la cuenta de token del activo de origen",
+      target_not_available_on_network: "el activo de destino no existe en esta red",
+      unsupported_target_asset: "el activo de destino no es compatible",
+      asset_not_available_on_network: "el activo de origen no existe en esta red",
+    };
+    const code = String(transfer.reason || "");
     const detail = String(
-      transfer.note || transfer.error || "La transferencia de la bóveda falló",
+      transfer.note ||
+        swapReasonNotes[code] ||
+        transfer.detail ||
+        transfer.error ||
+        "La transferencia de la bóveda falló",
     );
     return {
       status: "error" as const,
