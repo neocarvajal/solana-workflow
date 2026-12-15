@@ -210,7 +210,7 @@ export async function buildExecuteTransferSolInstruction(args: {
       { pubkey: args.policy, isSigner: false, isWritable: true },
       { pubkey: args.vault, isSigner: false, isWritable: true },
       { pubkey: args.destination, isSigner: false, isWritable: true },
-      { pubkey: args.crank, isSigner: true, isWritable: false },
+      { pubkey: args.crank, isSigner: true, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ],
     data: Buffer.concat([
@@ -264,13 +264,14 @@ export async function buildExecuteTransferSplInstruction(args: {
     programId: VAULT_PROGRAM_ID,
     keys: [
       { pubkey: args.policy, isSigner: false, isWritable: true },
-      { pubkey: args.vault, isSigner: false, isWritable: false },
+      { pubkey: args.vault, isSigner: false, isWritable: true },
       { pubkey: args.assetMint, isSigner: false, isWritable: false },
       { pubkey: args.vaultAta, isSigner: false, isWritable: true },
       { pubkey: args.destination, isSigner: false, isWritable: false },
       { pubkey: args.destinationAta, isSigner: false, isWritable: true },
-      { pubkey: args.crank, isSigner: true, isWritable: false },
+      { pubkey: args.crank, isSigner: true, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ],
     data: Buffer.concat([
       Buffer.from(discriminator),

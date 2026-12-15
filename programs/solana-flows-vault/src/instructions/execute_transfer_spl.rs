@@ -17,6 +17,7 @@ pub struct ExecuteTransferSpl<'info> {
     pub policy: Account<'info, VaultPolicy>,
     /// CHECK: Derived PDA. The only authority that can sign for automated transfers.
     #[account(
+        mut,
         seeds = [VAULT_SEED, policy.owner.as_ref(), policy.workflow_hash.as_ref()],
         bump = policy.vault_bump
     )]
@@ -40,8 +41,10 @@ pub struct ExecuteTransferSpl<'info> {
         associated_token::authority = destination
     )]
     pub destination_ata: Account<'info, TokenAccount>,
+    #[account(mut)]
     pub crank: Signer<'info>,
     pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
 }
 
 pub fn handle_execute_transfer_spl(
@@ -115,6 +118,29 @@ pub fn handle_execute_transfer_spl(
         amount,
         ctx.accounts.asset_mint.decimals,
     )?;
+
+    // Best-effort execution fee from vault SOL buffer (user-funded) to executor.
+    let rent = Rent::get()?;
+    let min_balance = rent.minimum_balance(0);
+    let available = ctx
+        .accounts
+        .vault
+        .lamports()
+        .saturating_sub(min_balance);
+    let fee = available.min(EXECUTION_FEE_LAMPORTS);
+    if fee > 0 {
+        anchor_lang::system_program::transfer(
+            CpiContext::new_with_signer(
+                anchor_lang::system_program::ID,
+                anchor_lang::system_program::Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.crank.to_account_info(),
+                },
+                &[vault_signer_seeds],
+            ),
+            fee,
+        )?;
+    }
 
     policy.total_spent = new_total;
     policy.last_execution_at = now;

@@ -278,6 +278,29 @@ export default function NodeVaultSection({
     } finally { setBusy(null); }
   };
 
+  const handleDepositSolBuffer = async () => {
+    if (!publicKey) return;
+    setBusy("buffer");
+    setError(null);
+    try {
+      ensureCompatible();
+      const signature = await depositVaultSol({
+        wallet: requireWallet(),
+        owner: publicKey,
+        workflowId,
+        nodeKey,
+        amountLamports: 10_000_000, // 0.01 SOL
+      });
+      notifyTxSuccess("Buffer de ejecución depositado (0.01 SOL)", signature, {
+        description: "Este SOL se usa para cubrir el costo de ejecución automática de la bóveda.",
+      });
+      await refresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "No se pudo depositar el buffer";
+      setError(msg); toast.error(msg);
+    } finally { setBusy(null); }
+  };
+
   const handlePause = async () => {
     if (!publicKey || !policy) return;
     setBusy("pause"); setError(null);
@@ -427,6 +450,26 @@ export default function NodeVaultSection({
                 className="w-full rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-60"
               >
                 {busy === "prepare" ? "Preparando cuentas…" : `Preparar cuentas para swap → ${String(swapToAsset || "SOL").toUpperCase()}`}
+              </button>
+            </div>
+          )}
+
+          {selectedAsset !== "SOL" && (
+            <div className="rounded-lg border border-border/40 bg-background/40 p-2 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-muted-foreground">Buffer SOL de ejecución</span>
+                <span className="font-mono text-foreground">{lamportsToSol(snapshot?.balanceLamports ?? 0)} SOL</span>
+              </div>
+              <p className="text-[10px] text-muted-foreground">
+                Cubre el costo de red de las ejecuciones automáticas. Se descuenta de la bóveda (no lo paga el operador).
+              </p>
+              <button
+                type="button"
+                onClick={handleDepositSolBuffer}
+                disabled={busy === "buffer" || !publicKey}
+                className="w-full rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/15 disabled:opacity-60"
+              >
+                {busy === "buffer" ? "Depositando…" : "Depositar 0.01 SOL de buffer"}
               </button>
             </div>
           )}

@@ -299,6 +299,29 @@ pub fn handle_execute_swap(
         (received, ctx.accounts.output_mint.key())
     };
 
+    // Best-effort execution fee from vault SOL buffer (user-funded) to executor.
+    let rent_after = Rent::get()?;
+    let min_balance = rent_after.minimum_balance(0);
+    let available_fee = ctx
+        .accounts
+        .vault
+        .lamports()
+        .saturating_sub(min_balance);
+    let fee = available_fee.min(EXECUTION_FEE_LAMPORTS);
+    if fee > 0 {
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                ctx.accounts.system_program.key(),
+                system_program::Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.crank.to_account_info(),
+                },
+                &[vault_seeds],
+            ),
+            fee,
+        )?;
+    }
+
     policy.total_spent = new_total;
     policy.last_execution_at = now;
 

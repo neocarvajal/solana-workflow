@@ -18,6 +18,11 @@ pub const RAYDIUM_ROUTER_MAINNET: Pubkey =
 pub const RAYDIUM_ROUTER_DEVNET: Pubkey =
     pubkey!("DRaybByLpbUL57LJARs3j8BitTxVfzBg351EaMr5UTCd");
 
+/// Lamports transferred from the vault PDA to the executor on each automated
+/// run as a network-fee reimbursement. The vault (funded by the user) pays its
+/// own execution cost so the operator does not subsidize transactions.
+pub const EXECUTION_FEE_LAMPORTS: u64 = 10_000;
+
 /// Returns true when `program` is a known Raydium router we allow the vault to
 /// CPI into. Keeping this an allowlist stops a compromised keeper from turning
 /// `execute_swap` into an arbitrary "drain via any program" primitive.

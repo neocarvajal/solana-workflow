@@ -512,6 +512,7 @@ fn execute_spl_ix(
             destination_ata: get_associated_token_address(&destination, &mint),
             crank: crank.pubkey(),
             token_program: spl_token::ID,
+            system_program: anchor_lang::system_program::ID,
         }
         .to_account_metas(None),
     )
