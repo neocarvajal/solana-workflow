@@ -51,6 +51,7 @@ import { solscanUrl } from "@/lib/solana";
 import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from "./AlertMessageEditor";
 import { getFlowNodes } from "@/lib/workflowStore";
 import NodeVaultSection from "./NodeVaultSection";
+import SwapVaultSetup from "./SwapVaultSetup";
 
 /* ── Per-module field definitions ────────────────────────────── */
 interface FieldDef {
@@ -531,6 +532,10 @@ const NodeSettingsModal: React.FC<{
 
   const fields = MODULE_FIELDS[node.module.type] ?? [];
   const visibleFields = fields.filter((field) => {
+    // En swap, origen/destino/monto viven en el panel de depósito unificado.
+    if (node.module.type === "swap" && ["from", "to", "amount"].includes(field.key)) {
+      return false;
+    }
     if (!field.showWhen) return true;
     const current = params[field.showWhen.key];
     return Array.isArray(field.showWhen.equals)
@@ -1106,18 +1111,26 @@ const NodeSettingsModal: React.FC<{
             </section>
           )}
 
-          {(node.module.type === "send_transaction" || node.module.type === "swap") && (
+          {node.module.type === "swap" ? (
+            <SwapVaultSetup
+              nodeKey={String(params.vaultNodeKey || "").trim()}
+              from={String(params.from || "USDC")}
+              to={String(params.to || "SOL")}
+              amount={params.amount}
+              onSaved={(next) =>
+                onSave({ ...node, params: mergeParams({ ...params, ...next }) })
+              }
+            />
+          ) : node.module.type === "send_transaction" ? (
             <NodeVaultSection
-              nodeType={node.module.type as "send_transaction" | "swap"}
+              nodeType="send_transaction"
               nodeKey={String(params.vaultNodeKey || "").trim()}
               ownerWallet={ownerWallet}
               destination={String(params.to || "").trim()}
-              swapFromAsset={String(params.from || "USDC")}
-              swapToAsset={String(params.to || "SOL")}
               transferAsset={String(params.asset || "USDC")}
               amountHint={params.amount}
             />
-          )}
+          ) : null}
 
           {node.module.type === "send_alert" && (
             <>

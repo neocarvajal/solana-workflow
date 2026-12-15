@@ -778,33 +778,21 @@ export async function withdrawVaultSpl(args: {
 
 const WSOL_MINT = new PublicKey("So11111111111111111111111111111111111111112");
 
-/**
- * Crea por adelantado las ATAs que el swap del vault puede necesitar.
- * El pagador es el usuario (owner), no el crank, para que el producto no
- * dependa de SOL del operador. Es idempotente: solo crea las que faltan.
- */
-export async function prepareVaultSwapAccounts(args: {
-  wallet: VaultWallet;
+async function buildPrepareSwapAccountInstructions(args: {
   owner: PublicKey;
-  workflowId: string;
-  nodeKey?: string | null;
-  outputMint: string; // mint SPL de salida; usa WSOL para salida nativa
-  destination: string;
+  vault: PublicKey;
+  destination: PublicKey;
+  outputMint: PublicKey;
   inputIsNative: boolean;
   outputIsNative: boolean;
-  connection?: Connection;
-}): Promise<{ signature: string | null; created: string[] }> {
-  const connection = args.connection || appConnection;
-  const { vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
-  const destination = new PublicKey(args.destination);
-  const outputMint = new PublicKey(args.outputMint);
-
+  connection: Connection;
+}): Promise<{ instructions: TransactionInstruction[]; created: string[] }> {
   const instructions: TransactionInstruction[] = [];
   const created: string[] = [];
 
   const maybeCreateAta = async (mint: PublicKey, ataOwner: PublicKey, label: string) => {
     const ata = getAssociatedTokenAddressSync(mint, ataOwner, true);
-    const info = await connection.getAccountInfo(ata);
+    const info = await args.connection.getAccountInfo(ata);
     if (!info) {
       instructions.push(
         createAssociatedTokenAccountInstruction(args.owner, ata, ataOwner, mint),
@@ -814,18 +802,185 @@ export async function prepareVaultSwapAccounts(args: {
   };
 
   if (!args.outputIsNative) {
-    await maybeCreateAta(outputMint, vault, "vault_output");
-    await maybeCreateAta(outputMint, destination, "destination_output");
+    await maybeCreateAta(args.outputMint, args.vault, "vault_output");
+    await maybeCreateAta(args.outputMint, args.destination, "destination_output");
   }
-
   if (args.inputIsNative || args.outputIsNative) {
-    await maybeCreateAta(WSOL_MINT, vault, "vault_wsol");
+    await maybeCreateAta(WSOL_MINT, args.vault, "vault_wsol");
+  }
+  return { instructions, created };
+}
+
+/**
+ * Crea por adelantado las ATAs que el swap del vault puede necesitar.
+ * El pagador es el usuario (owner), no el ejecutor. Es idempotente.
+ */
+export async function prepareVaultSwapAccounts(args: {
+  wallet: VaultWallet;
+  owner: PublicKey;
+  workflowId: string;
+  nodeKey?: string | null;
+  outputMint: string; // mint SPL de salida; usa la mint de SOL para salida nativa
+  destination: string;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  connection?: Connection;
+}): Promise<{ signature: string | null; created: string[] }> {
+  const connection = args.connection || appConnection;
+  const { vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
+  const built = await buildPrepareSwapAccountInstructions({
+    owner: args.owner,
+    vault,
+    destination: new PublicKey(args.destination),
+    outputMint: new PublicKey(args.outputMint),
+    inputIsNative: args.inputIsNative,
+    outputIsNative: args.outputIsNative,
+    connection,
+  });
+  if (built.instructions.length === 0) return { signature: null, created: [] };
+  const signature = await sendVaultTransaction(args.wallet, built.instructions, connection);
+  return { signature, created: built.created };
+}
+
+/**
+ * Configura por completo un swap de bóveda en UNA sola transacción:
+ * política, depósito del activo de origen, ATAs de salida y buffer SOL de gas.
+ * El usuario firma una sola vez y el nodo queda listo para ejecutarse.
+ */
+export async function setupVaultSwap(args: {
+  wallet: VaultWallet;
+  owner: PublicKey;
+  workflowId: string;
+  nodeKey: string;
+  fromMint: string;
+  toMint: string;
+  amountBaseUnits: number;
+  maxPerRunBaseUnits: number;
+  maxTotalBaseUnits: number;
+  minIntervalSeconds: number;
+  keeper: string;
+  existingPolicy: boolean;
+  bufferLamports?: number;
+  connection?: Connection;
+}): Promise<{ signature: string; created: string[] }> {
+  const connection = args.connection || appConnection;
+  const fromMint = new PublicKey(args.fromMint);
+  const toMint = new PublicKey(args.toMint);
+  const inputIsNative = fromMint.equals(PublicKey.default);
+  const outputIsNative = toMint.equals(PublicKey.default);
+  const outputTradeMint = outputIsNative ? WSOL_MINT : toMint;
+  const destination = args.owner; // en swaps el destino final es la propia wallet
+  const addresses = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
+  const keeper = new PublicKey(args.keeper);
+  if (destination.equals(addresses.vault)) {
+    throw new Error("El destino no puede ser la propia bóveda");
   }
 
-  if (instructions.length === 0) {
-    return { signature: null, created: [] };
+  const instructions: TransactionInstruction[] = [];
+
+  if (args.existingPolicy) {
+    instructions.push(
+      new TransactionInstruction({
+        programId: VAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: args.owner, isSigner: true, isWritable: false },
+          { pubkey: addresses.policy, isSigner: false, isWritable: true },
+        ],
+        data: Buffer.concat([
+          await discriminator("update_policy"),
+          destination.toBuffer(),
+          encodeU64(args.maxPerRunBaseUnits),
+          encodeU64(args.maxTotalBaseUnits),
+          encodeI64(args.minIntervalSeconds),
+          encodeI64(0),
+          Buffer.concat([Buffer.from([1]), keeper.toBuffer()]),
+          fromMint.toBuffer(),
+        ]),
+      }),
+    );
+  } else {
+    instructions.push(
+      await initializeInstruction({
+        owner: args.owner,
+        policy: addresses.policy,
+        vault: addresses.vault,
+        workflowId: vaultScopeId(args.workflowId, args.nodeKey),
+        workflowHash: addresses.workflowHash,
+        destination,
+        assetMint: fromMint,
+        maxPerRun: args.maxPerRunBaseUnits,
+        maxTotal: args.maxTotalBaseUnits,
+        minIntervalSeconds: args.minIntervalSeconds,
+        expiresAt: 0,
+        keeper,
+      }),
+    );
+  }
+
+  if (!inputIsNative) {
+    instructions.push(
+      ...await ensureTokenAccounts({
+        owner: args.owner,
+        vault: addresses.vault,
+        mint: fromMint,
+        connection,
+      }),
+    );
+  }
+
+  const prepared = await buildPrepareSwapAccountInstructions({
+    owner: args.owner,
+    vault: addresses.vault,
+    destination,
+    outputMint: outputTradeMint,
+    inputIsNative,
+    outputIsNative,
+    connection,
+  });
+  instructions.push(...prepared.instructions);
+
+  if (inputIsNative) {
+    instructions.push(
+      SystemProgram.transfer({
+        fromPubkey: args.owner,
+        toPubkey: addresses.vault,
+        lamports: args.amountBaseUnits,
+      }),
+    );
+  } else {
+    const vaultAta = getAssociatedTokenAddressSync(fromMint, addresses.vault, true);
+    const ownerAta = getAssociatedTokenAddressSync(fromMint, args.owner, true);
+    instructions.push(
+      new TransactionInstruction({
+        programId: VAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: args.owner, isSigner: true, isWritable: true },
+          { pubkey: addresses.policy, isSigner: false, isWritable: false },
+          { pubkey: addresses.vault, isSigner: false, isWritable: false },
+          { pubkey: fromMint, isSigner: false, isWritable: false },
+          { pubkey: ownerAta, isSigner: false, isWritable: true },
+          { pubkey: vaultAta, isSigner: false, isWritable: true },
+          { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data: Buffer.concat([
+          await discriminator("deposit_spl"),
+          encodeU64(args.amountBaseUnits),
+        ]),
+      }),
+    );
+  }
+
+  const bufferLamports = args.bufferLamports ?? 10_000_000;
+  if (bufferLamports > 0) {
+    instructions.push(
+      SystemProgram.transfer({
+        fromPubkey: args.owner,
+        toPubkey: addresses.vault,
+        lamports: bufferLamports,
+      }),
+    );
   }
 
   const signature = await sendVaultTransaction(args.wallet, instructions, connection);
-  return { signature, created };
+  return { signature, created: prepared.created };
 }
