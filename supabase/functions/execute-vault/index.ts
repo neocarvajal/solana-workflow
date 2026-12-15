@@ -389,10 +389,10 @@ Deno.serve(async (req) => {
         vaultOutputAta = await ensureAta(outputMint, addresses.vault, "vault_output");
         destinationOutputAta = await ensureAta(outputMint, destination, "destination_output");
       }
-      if (inputIsNative || outputIsNative) {
-        // Raydium envuelve/desenvuelve SOL nativo vía esta cuenta WSOL del vault.
-        await ensureAta(WSOL_MINT, addresses.vault, "vault_wsol");
-      }
+      // Para SOL nativo el router crea y cierra por sí mismo una cuenta WSOL
+      // temporal, pagada con el buffer SOL de la bóveda. No exigimos una ATA
+      // WSOL permanente: el router la cerraría en la primera ejecución y las
+      // ejecuciones siguientes quedarían bloqueadas por "swap_accounts_not_prepared".
 
       if (missingAtas.length > 0) {
         return json(

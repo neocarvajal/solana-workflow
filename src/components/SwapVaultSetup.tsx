@@ -30,6 +30,18 @@ type Props = {
 const fieldClass =
   "min-h-10 w-full rounded-lg border border-border/40 bg-background/70 px-3 py-2 text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50";
 
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+
+type QuotePreview = {
+  outputAmount: string;
+  priceImpactPct: number | string | null;
+};
+
+/** Raydium trades native SOL through WSOL, so the quote uses the wrapped mint. */
+function quoteMint(symbol: VaultAssetSymbol): string {
+  return symbol === "SOL" ? WSOL_MINT : VAULT_ASSETS[symbol].mint;
+}
+
 export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: Props) {
   const wallet = useWallet();
   const { publicKey } = wallet;
@@ -54,6 +66,8 @@ export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: P
   const [busy, setBusy] = useState(false);
   const [step, setStep] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [quote, setQuote] = useState<QuotePreview | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!publicKey || !workflowId || !nodeKey) {
@@ -83,6 +97,41 @@ export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: P
       setAmountInput(String(amount));
     }
   }, [from, to, amount, busy]);
+
+  // Vista previa: muestra cuánto devolvería la ruta antes de pedir la firma.
+  // En devnet los pools de prueba pueden dar precios muy distintos a los reales.
+  useEffect(() => {
+    if (busy || fromAsset === toAsset) {
+      setQuote(null);
+      return;
+    }
+    let baseUnits: number;
+    try {
+      baseUnits = assetToBaseUnits(fromAsset, amountInput);
+    } catch {
+      setQuote(null);
+      return;
+    }
+    if (!Number.isSafeInteger(baseUnits) || baseUnits <= 0) {
+      setQuote(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    setQuoteLoading(true);
+    const params = new URLSearchParams({
+      cluster,
+      inputMint: quoteMint(fromAsset),
+      outputMint: quoteMint(toAsset),
+      amount: String(baseUnits),
+    });
+    fetch(`/api/raydium/quote?${params.toString()}`, { signal: controller.signal })
+      .then((response) => response.json())
+      .then((data) => setQuote(data?.ok ? data : null))
+      .catch(() => setQuote(null))
+      .finally(() => setQuoteLoading(false));
+    return () => controller.abort();
+  }, [fromAsset, toAsset, amountInput, cluster, busy]);
 
   const policyAsset = snapshot?.policyData
     ? findVaultAssetByMint(snapshot.policyData.assetMint)
@@ -255,6 +304,33 @@ export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: P
           placeholder="1"
         />
       </div>
+
+      {fromAsset !== toAsset && (
+        <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-2.5 text-[11px]">
+          {quoteLoading ? (
+            <p className="text-muted-foreground">Consultando cuánto recibirías…</p>
+          ) : quote ? (
+            <>
+              <p className="text-foreground">
+                Recibirías aprox.{" "}
+                <span className="font-semibold">
+                  {baseUnitsToAmount(toAsset, BigInt(quote.outputAmount))} {toAsset}
+                </span>{" "}
+                por {amountInput || "0"} {fromAsset}.
+              </p>
+              <p className="mt-1 text-muted-foreground">
+                {cluster === "devnet"
+                  ? "Devnet: los pools de prueba pueden mostrar precios irreales. Verifica esta estimación antes de continuar."
+                  : `Impacto estimado: ${quote.priceImpactPct ?? "n/d"}%. El resultado final puede variar.`}
+              </p>
+            </>
+          ) : (
+            <p className="text-muted-foreground">
+              No hay cotización disponible para este par en {cluster}.
+            </p>
+          )}
+        </div>
+      )}
 
       <details className="rounded-lg border border-border/40 bg-background/40 p-2 text-[11px]">
         <summary className="cursor-pointer font-medium text-muted-foreground">

@@ -805,9 +805,9 @@ async function buildPrepareSwapAccountInstructions(args: {
     await maybeCreateAta(args.outputMint, args.vault, "vault_output");
     await maybeCreateAta(args.outputMint, args.destination, "destination_output");
   }
-  if (args.inputIsNative || args.outputIsNative) {
-    await maybeCreateAta(WSOL_MINT, args.vault, "vault_wsol");
-  }
+  // El router de Raydium crea y cierra su propia cuenta WSOL temporal cuando
+  // hay SOL nativo. Crear una ATA WSOL permanente aquí es contraproducente:
+  // el primer swap la cerraría y las ejecuciones siguientes fallarían.
   return { instructions, created };
 }
 
