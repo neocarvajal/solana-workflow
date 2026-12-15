@@ -1113,6 +1113,7 @@ const NodeSettingsModal: React.FC<{
               ownerWallet={ownerWallet}
               destination={String(params.to || "").trim()}
               swapFromAsset={String(params.from || "USDC")}
+              swapToAsset={String(params.to || "SOL")}
               transferAsset={String(params.asset || "USDC")}
               amountHint={params.amount}
             />

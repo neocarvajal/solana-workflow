@@ -14,6 +14,7 @@ import {
   fetchVaultSnapshot,
   initializeVaultPolicy,
   lamportsToSol,
+  prepareVaultSwapAccounts,
   setVaultPaused,
   updateVaultPolicy,
   vaultScopeId,
@@ -41,6 +42,8 @@ type Props = {
   destination: string;
   /** For swap nodes: input asset symbol (from). */
   swapFromAsset?: string;
+  /** For swap nodes: output asset symbol (to). */
+  swapToAsset?: string;
   /** For transfer nodes: asset symbol. */
   transferAsset?: string;
   /** Amount hint for deposit/limits. */
@@ -57,6 +60,7 @@ export default function NodeVaultSection({
   ownerWallet,
   destination,
   swapFromAsset,
+  swapToAsset,
   transferAsset,
   amountHint,
 }: Props) {
@@ -235,6 +239,45 @@ export default function NodeVaultSection({
     } finally { setBusy(null); }
   };
 
+  const handlePrepareSwapAccounts = async () => {
+    if (!publicKey) return;
+    setBusy("prepare");
+    setError(null);
+    try {
+      const outSymbol = (swapToAsset || "SOL").toUpperCase();
+      const outputIsNative = outSymbol === "SOL";
+      const inputIsNative = selectedAsset === "SOL";
+      const outputMint = outputIsNative
+        ? "So11111111111111111111111111111111111111112"
+        : VAULT_ASSETS[outSymbol as VaultAssetSymbol]?.mint;
+      if (!outputMint) throw new Error(`Token de salida no soportado: ${outSymbol}`);
+      if (!effectiveDestination) throw new Error("Falta la dirección de destino para preparar las cuentas.");
+
+      const result = await prepareVaultSwapAccounts({
+        wallet: requireWallet(),
+        owner: publicKey,
+        workflowId,
+        nodeKey,
+        outputMint,
+        destination: effectiveDestination,
+        inputIsNative,
+        outputIsNative,
+      });
+
+      if (!result.signature) {
+        toast.success("Las cuentas de swap ya están preparadas.");
+      } else {
+        notifyTxSuccess("Cuentas de swap preparadas", result.signature, {
+          description: `Se crearon ${result.created.length} cuenta(s) ATA. Rent pagado por tu wallet.`,
+        });
+      }
+      await refresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "No se pudieron preparar las cuentas";
+      setError(msg); toast.error(msg);
+    } finally { setBusy(null); }
+  };
+
   const handlePause = async () => {
     if (!publicKey || !policy) return;
     setBusy("pause"); setError(null);
@@ -371,6 +414,23 @@ export default function NodeVaultSection({
               {busy === "deposit" ? "…" : "Depositar"}
             </button>
           </div>
+
+          {isSwap && (
+            <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 p-2 space-y-2">
+              <p className="text-[11px] text-muted-foreground">
+                <span className="font-medium text-foreground">Preparación de swap (una sola vez):</span> crea las cuentas de token (ATAs) que la ruta pueda necesitar. El rent lo paga tu wallet al prepararlas.
+              </p>
+              <button
+                type="button"
+                onClick={handlePrepareSwapAccounts}
+                disabled={busy === "prepare" || !publicKey}
+                className="w-full rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/15 disabled:opacity-60"
+              >
+                {busy === "prepare" ? "Preparando cuentas…" : `Preparar cuentas para swap → ${String(swapToAsset || "SOL").toUpperCase()}`}
+              </button>
+            </div>
+          )}
+
           <div className="flex gap-2">
             <button type="button" onClick={handleWithdraw} disabled={busy === "withdraw"} className="flex-1 rounded-lg border border-border/50 px-3 py-2 text-xs hover:bg-muted disabled:opacity-60">
               {busy === "withdraw" ? "Retirando…" : "Retirar disponible"}

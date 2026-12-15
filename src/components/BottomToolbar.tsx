@@ -653,7 +653,16 @@ const BottomToolbar: React.FC = () => {
             }
             setErrorNodeId(node.id);
             console.error("Step execution error:", err);
-            throw new Error(`El paso ${i} falló: ${err.message}`);
+            const raw = err?.message || String(err);
+            if (raw.includes("insufficient lamports")) {
+              const m = raw.match(/insufficient lamports (\d+), need (\d+)/);
+              const have = m ? (Number(m[1]) / 1e9).toFixed(6) : "?";
+              const need = m ? (Number(m[2]) / 1e9).toFixed(6) : "?";
+              throw new Error(
+                `El paso ${i} falló: saldo SOL insuficiente para pagar rent/fees (tienes ${have} SOL, se requieren ~${need} SOL). Fondea con SOL la wallet que firma/paga esta transacción.`
+              );
+            }
+            throw new Error(`El paso ${i} falló: ${raw}`);
           }
         }
 

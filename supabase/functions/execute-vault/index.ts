@@ -204,8 +204,19 @@ Deno.serve(async (req) => {
     }
 
     const crankBalance = await connection.getBalance(crank.publicKey);
-    if (crankBalance <= 0) {
-      return json({ error: "Crank has no SOL for fees" }, 503);
+    const MIN_CRANK_LAMPORTS = 10_000_000; // 0.01 SOL: margen para fees de red
+    if (crankBalance < MIN_CRANK_LAMPORTS) {
+      return json(
+        {
+          error: "execution_infrastructure_unavailable",
+          code: "execution_infrastructure_unavailable",
+          note:
+            "El servicio de ejecución automática no está disponible temporalmente. Intenta de nuevo en unos minutos.",
+          balanceLamports: crankBalance,
+          minLamports: MIN_CRANK_LAMPORTS,
+        },
+        503,
+      );
     }
 
     const action = String(body.action || "transfer").toLowerCase();
@@ -346,39 +357,54 @@ Deno.serve(async (req) => {
         }
       }
 
-      const createdAtas = new Set<string>();
+      // Las ATAs necesarias deben prepararse por adelantado (pagadas por el
+      // usuario). No las crea el crank: evita subsidiar rent y que el flujo
+      // falle cuando el crank se queda sin SOL.
+      const missingAtas: Array<{ mint: string; owner: string; ata: string; role: string }> = [];
+      const checkedAtas = new Set<string>();
       const ensureAta = async (
         mint: PublicKey,
         ataOwner: PublicKey,
+        role: string,
       ): Promise<PublicKey> => {
         const ata = getAssociatedTokenAddressSync(mint, ataOwner, true);
         const key = ata.toBase58();
-        if (createdAtas.has(key)) return ata;
+        if (checkedAtas.has(key)) return ata;
+        checkedAtas.add(key);
         const info = await connection.getAccountInfo(ata);
         if (!info) {
-          instructions.push(
-            buildCreateAtaInstruction({
-              payer: crank.publicKey,
-              owner: ataOwner,
-              mint,
-              ata,
-            }),
-          );
+          missingAtas.push({
+            mint: mint.toBase58(),
+            owner: ataOwner.toBase58(),
+            ata: key,
+            role,
+          });
         }
-        createdAtas.add(key);
         return ata;
       };
 
       let vaultOutputAta = addresses.vault;
       let destinationOutputAta = destination;
       if (!outputIsNative) {
-        vaultOutputAta = await ensureAta(outputMint, addresses.vault);
-        destinationOutputAta = await ensureAta(outputMint, destination);
+        vaultOutputAta = await ensureAta(outputMint, addresses.vault, "vault_output");
+        destinationOutputAta = await ensureAta(outputMint, destination, "destination_output");
       }
       if (inputIsNative || outputIsNative) {
-        // Raydium wraps/unwraps native SOL through this account. Creating it
-        // here (crank pays rent) keeps the vault's lamport delta predictable.
-        await ensureAta(WSOL_MINT, addresses.vault);
+        // Raydium envuelve/desenvuelve SOL nativo vía esta cuenta WSOL del vault.
+        await ensureAta(WSOL_MINT, addresses.vault, "vault_wsol");
+      }
+
+      if (missingAtas.length > 0) {
+        return json(
+          {
+            error: "swap_accounts_not_prepared",
+            code: "swap_accounts_not_prepared",
+            missingAtas,
+            note:
+              "Faltan cuentas de token (ATA) necesarias para el swap. Prepáralas una sola vez desde la configuración del vault (el usuario paga el rent).",
+          },
+          400,
+        );
       }
 
       const slippageBps = Number(body.slippage_bps ?? 100);

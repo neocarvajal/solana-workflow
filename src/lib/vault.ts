@@ -775,3 +775,57 @@ export async function withdrawVaultSpl(args: {
   });
   return sendVaultTransaction(args.wallet, [...setup, instruction], connection);
 }
+
+const WSOL_MINT = new PublicKey("So11111111111111111111111111111111111111112");
+
+/**
+ * Crea por adelantado las ATAs que el swap del vault puede necesitar.
+ * El pagador es el usuario (owner), no el crank, para que el producto no
+ * dependa de SOL del operador. Es idempotente: solo crea las que faltan.
+ */
+export async function prepareVaultSwapAccounts(args: {
+  wallet: VaultWallet;
+  owner: PublicKey;
+  workflowId: string;
+  nodeKey?: string | null;
+  outputMint: string; // mint SPL de salida; usa WSOL para salida nativa
+  destination: string;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  connection?: Connection;
+}): Promise<{ signature: string | null; created: string[] }> {
+  const connection = args.connection || appConnection;
+  const { vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
+  const destination = new PublicKey(args.destination);
+  const outputMint = new PublicKey(args.outputMint);
+
+  const instructions: TransactionInstruction[] = [];
+  const created: string[] = [];
+
+  const maybeCreateAta = async (mint: PublicKey, ataOwner: PublicKey, label: string) => {
+    const ata = getAssociatedTokenAddressSync(mint, ataOwner, true);
+    const info = await connection.getAccountInfo(ata);
+    if (!info) {
+      instructions.push(
+        createAssociatedTokenAccountInstruction(args.owner, ata, ataOwner, mint),
+      );
+      created.push(`${label}:${ata.toBase58()}`);
+    }
+  };
+
+  if (!args.outputIsNative) {
+    await maybeCreateAta(outputMint, vault, "vault_output");
+    await maybeCreateAta(outputMint, destination, "destination_output");
+  }
+
+  if (args.inputIsNative || args.outputIsNative) {
+    await maybeCreateAta(WSOL_MINT, vault, "vault_wsol");
+  }
+
+  if (instructions.length === 0) {
+    return { signature: null, created: [] };
+  }
+
+  const signature = await sendVaultTransaction(args.wallet, instructions, connection);
+  return { signature, created };
+}
