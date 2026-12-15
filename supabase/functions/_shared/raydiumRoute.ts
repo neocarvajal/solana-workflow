@@ -64,6 +64,40 @@ export type RaydiumFailure = {
   detail: string;
 };
 
+const LOOKUP_TABLE_META_SIZE = 56;
+
+/**
+ * Decodes an address lookup table without web3.js's BufferLayout path, which
+ * fails with a DataView range error inside Deno's Edge runtime. Only the
+ * `addresses` field is needed to resolve a v0 message's account keys.
+ */
+function decodeLookupTable(
+  key: PublicKey,
+  data: Uint8Array,
+): AddressLookupTableAccount {
+  if (
+    data.length < LOOKUP_TABLE_META_SIZE ||
+    (data.length - LOOKUP_TABLE_META_SIZE) % 32 !== 0
+  ) {
+    throw new Error(`invalid lookup table data (${data.length} bytes)`);
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const addresses: PublicKey[] = [];
+  for (let offset = LOOKUP_TABLE_META_SIZE; offset < data.length; offset += 32) {
+    addresses.push(new PublicKey(data.subarray(offset, offset + 32)));
+  }
+  return new AddressLookupTableAccount({
+    key,
+    state: {
+      deactivationSlot: view.getBigUint64(4, true),
+      lastExtendedSlot: view.getBigUint64(12, true),
+      lastExtendedSlotStartIndex: data[20],
+      authority: data[22] === 1 ? new PublicKey(data.subarray(23, 55)) : undefined,
+      addresses,
+    },
+  });
+}
+
 function clampSlippage(value: number): number {
   if (!Number.isFinite(value)) return 100;
   return Math.max(1, Math.min(5000, Math.round(value)));
@@ -190,8 +224,8 @@ export async function buildRaydiumSwap(args: {
 
   const addressLookupTables: AddressLookupTableAccount[] = [];
   for (const lookupKey of lookupKeys) {
-    const resolved = await args.connection.getAddressLookupTable(lookupKey);
-    if (!resolved.value) {
+    const raw = await args.connection.getAccountInfo(lookupKey);
+    if (!raw) {
       return {
         ok: false,
         status: 502,
@@ -199,7 +233,16 @@ export async function buildRaydiumSwap(args: {
         detail: `Address lookup table ${lookupKey.toBase58()} is not available on this RPC.`,
       };
     }
-    addressLookupTables.push(resolved.value);
+    try {
+      addressLookupTables.push(decodeLookupTable(lookupKey, raw.data));
+    } catch (error) {
+      return {
+        ok: false,
+        status: 502,
+        code: "swap_lookup_table_invalid",
+        detail: `Address lookup table ${lookupKey.toBase58()} could not be decoded (${raw.data.length} bytes): ${String(error)}`,
+      };
+    }
   }
 
   return { ok: true, build: { transaction, addressLookupTables } };
