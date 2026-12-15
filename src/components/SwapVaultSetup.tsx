@@ -136,6 +136,8 @@ export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: P
   const policyAsset = snapshot?.policyData
     ? findVaultAssetByMint(snapshot.policyData.assetMint)
     : null;
+  const quoteImpact = Number(quote?.priceImpactPct);
+  const highPriceImpact = Number.isFinite(quoteImpact) && quoteImpact > 5;
 
   const handleSetup = async () => {
     if (!publicKey) return setError("Conecta tu wallet");
@@ -318,10 +320,14 @@ export default function SwapVaultSetup({ nodeKey, from, to, amount, onSaved }: P
                 </span>{" "}
                 por {amountInput || "0"} {fromAsset}.
               </p>
-              <p className="mt-1 text-muted-foreground">
-                {cluster === "devnet"
-                  ? "Devnet: los pools de prueba pueden mostrar precios irreales. Verifica esta estimación antes de continuar."
-                  : `Impacto estimado: ${quote.priceImpactPct ?? "n/d"}%. El resultado final puede variar.`}
+              <p
+                className={`mt-1 ${highPriceImpact ? "text-red-600 dark:text-red-300" : "text-muted-foreground"}`}
+              >
+                {highPriceImpact
+                  ? `Impacto de precio alto: ${quoteImpact.toFixed(2)}%. El ejecutor bloqueará esta ruta.`
+                  : cluster === "devnet"
+                    ? "Devnet: los pools de prueba pueden mostrar precios irreales. Verifica esta estimación antes de continuar."
+                    : `Impacto estimado: ${quote.priceImpactPct ?? "n/d"}%. El resultado final puede variar.`}
               </p>
             </>
           ) : (

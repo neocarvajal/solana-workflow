@@ -450,6 +450,30 @@ Deno.serve(async (req) => {
         );
       }
 
+      // Rechaza rutas con impacto de precio anómalo (típico de pools de devnet
+      // desbalanceados) antes de firmar cualquier transacción.
+      const maxPriceImpactPct = Number(
+        Deno.env.get("MAX_SWAP_PRICE_IMPACT_PCT") ?? 5,
+      );
+      if (Number.isFinite(maxPriceImpactPct) && maxPriceImpactPct > 0) {
+        const priceImpactPct = Number(quoteData.priceImpactPct);
+        if (
+          Number.isFinite(priceImpactPct) &&
+          priceImpactPct > maxPriceImpactPct
+        ) {
+          return json(
+            {
+              error: "swap_price_impact_too_high",
+              code: "swap_price_impact_too_high",
+              priceImpactPct,
+              maxPriceImpactPct,
+              note: `La ruta tiene un impacto de precio de ${priceImpactPct.toFixed(2)}%, por encima del límite de ${maxPriceImpactPct}%. No se ejecutó el swap para proteger tu saldo.`,
+            },
+            400,
+          );
+        }
+      }
+
       const minAmountOut =
         body.min_amount_out !== undefined && body.min_amount_out !== null
           ? BigInt(String(body.min_amount_out))
