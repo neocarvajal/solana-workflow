@@ -792,8 +792,8 @@ const NodeSettingsModal: React.FC<{
               {" · "}Modo: <span className="font-medium">{executionModeLabel(globalMode)}</span>
             </p>
             <p className="mt-1 text-[11px] text-muted-foreground">
-              Se aplica a todos los nodos. Cámbialo en los selectores de la barra inferior; los
-              disparadores ya no tienen un intervalo propio.
+              Se aplica a todos los nodos. Cámbialo en el modal de ejecución de la barra inferior;
+              los disparadores ya no tienen un intervalo propio.
             </p>
           </section>
 

@@ -14,6 +14,7 @@ import {
 import { notifyTxSuccess } from '@/lib/tx-toast';
 import { useVaultReady } from '@/lib/useVaultReady';
 import MainnetPublishWarning from './MainnetPublishWarning';
+import ExecutionSettingsModal from './ExecutionSettingsModal';
 import ThemeToggle from './ThemeToggle';
 import { Switch } from '@/components/ui/switch';
 import {
@@ -29,24 +30,14 @@ import {
   getFlowNodes, getCanvasScale, setCanvasScale, subscribeScale, getScenarioName,
   setRunningNodeId, setAnimatingLineIndex, setErrorNodeId, saveWorkflow, saveLocalOnly,
   rememberSavedWorkflow, getSavedWorkflows,
-  getExecutionFrequency, setExecutionFrequency as persistExecutionFrequency, subscribeExecutionFrequency,
-  getExecutionMode, setExecutionMode as persistExecutionMode, subscribeExecutionMode,
+  getExecutionFrequency, subscribeExecutionFrequency,
+  getExecutionMode, subscribeExecutionMode,
   getWorkflowId, setWorkflowId, subscribeWorkflowId, subscribeOnchainMeta, type OnchainMeta,
   getScheduledRunState, subscribeScheduledRun, type ScheduledRunState,
 } from '@/lib/workflowStore';
 import {
-  CALENDAR_FREQUENCIES,
-  CALENDAR_FREQUENCY_LABELS,
-  EXECUTION_MODE_OPTIONS,
-  INTERVAL_FREQUENCIES,
-  INTERVAL_FREQUENCY_LABELS,
-  formatOneOffSchedule,
-  formatSpecificDays,
-  isOneOffSchedule,
-  isSpecificDaysFrequency,
+  executionModeLabel,
   nextRunForSchedule,
-  parseOneOffSchedule,
-  parseSpecificDays,
   scheduleLabel,
   scheduleToSeconds,
   type ExecutionMode,
@@ -62,23 +53,6 @@ import { useRouter } from 'next/router';
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
-
-const WEEKDAY_OPTIONS = [
-  { day: 1, label: "L" },
-  { day: 2, label: "M" },
-  { day: 3, label: "X" },
-  { day: 4, label: "J" },
-  { day: 5, label: "V" },
-  { day: 6, label: "S" },
-  { day: 7, label: "D" },
-];
-
-/** `datetime-local` expects local wall-clock time, not a UTC ISO string. */
-function toDateTimeLocalValue(ms: number): string {
-  const date = new Date(ms);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
 
 function mainnetWarningAcknowledged(): boolean {
   if (typeof window === "undefined") return false;
@@ -131,6 +105,7 @@ const BottomToolbar: React.FC = () => {
   const [scale, setScale] = useState(getCanvasScale());
   const [executionFrequency, setExecutionFrequency] = useState(getExecutionFrequency());
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(getExecutionMode());
+  const [executionSettingsOpen, setExecutionSettingsOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [lastTxData, setLastTxData] = useState<{ signature: string; actionType: string; blockhash?: string } | null>(null);
   const [scheduledRun, setScheduledRun] = useState<ScheduledRunState>(getScheduledRunState());
@@ -959,21 +934,6 @@ const BottomToolbar: React.FC = () => {
   }
   };
 
-  const oneOffRange = parseOneOffSchedule(executionFrequency);
-  const updateOneOffDate = (field: "start" | "end", value: string) => {
-    const ms = new Date(value).getTime();
-    if (!Number.isFinite(ms)) return;
-    let start = oneOffRange?.start ?? Date.now() + 3_600_000;
-    let end = oneOffRange?.end ?? start + 3_600_000;
-    if (field === "start") {
-      start = ms;
-      if (end <= start) end = start + 3_600_000;
-    } else {
-      end = ms;
-      if (end <= start) start = end - 3_600_000;
-    }
-    persistExecutionFrequency(formatOneOffSchedule(start, end));
-  };
   const isWorkflowActive = Boolean(
     activationRow?.enabled && activationRow?.automation_status === "active",
   );
@@ -1097,130 +1057,27 @@ const BottomToolbar: React.FC = () => {
           </div>
 
           <div className="flex w-full min-w-0 items-stretch gap-2 lg:w-auto lg:justify-end">
-          <div className="flex min-w-0 flex-1 flex-col gap-1 lg:flex-none">
-            <div className="flex min-w-0 items-center gap-1 rounded-full bg-muted/50">
-              <div className="flex min-w-0 items-center gap-1 px-2 py-0 text-muted-foreground">
-                <Clock className="h-4 w-4 shrink-0" />
-                <select
-                  value={executionFrequency}
-                  onChange={(event) => {
-                    const value = event.target.value;
-                    if (value === "manual") {
-                      const start = Date.now() + 3_600_000;
-                      persistExecutionFrequency(formatOneOffSchedule(start, start + 3_600_000));
-                      return;
-                    }
-                    persistExecutionFrequency(value);
-                  }}
-                  className="h-10 w-full min-w-0 border-none bg-transparent text-base focus:outline-none lg:w-auto lg:text-sm"
-                  aria-label="Frecuencia de ejecución"
-                  title={`Frecuencia del workflow: ${scheduleLabel(executionFrequency)}`}
-                >
-                  <optgroup label="Intervalos regulares">
-                    {INTERVAL_FREQUENCIES.map((value) => (
-                      <option key={value} value={value}>
-                        {INTERVAL_FREQUENCY_LABELS[value]}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="Calendario">
-                    {CALENDAR_FREQUENCIES.map((value) => (
-                      <option key={value} value={value}>
-                        {CALENDAR_FREQUENCY_LABELS[value]}
-                      </option>
-                    ))}
-                    <option
-                      value={isSpecificDaysFrequency(executionFrequency) ? executionFrequency : "days:1"}
-                    >
-                      Días específicos (09:00 UTC)
-                    </option>
-                  </optgroup>
-                  <option value={isOneOffSchedule(executionFrequency) ? executionFrequency : "manual"}>
-                    Manual (elegir desde/hasta)
-                  </option>
-                </select>
-              </div>
-            </div>
-            {isSpecificDaysFrequency(executionFrequency) && (
-              <div
-                className="flex items-center justify-center gap-1 rounded-full border border-border/40 bg-background/60 px-2 py-1"
-                aria-label="Días específicos de ejecución"
-              >
-                {WEEKDAY_OPTIONS.map(({ day, label }) => {
-                  const selected = parseSpecificDays(executionFrequency).includes(day);
-                  return (
-                    <button
-                      key={day}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => {
-                        const current = parseSpecificDays(executionFrequency);
-                        const next = selected
-                          ? current.filter((value) => value !== day)
-                          : [...current, day];
-                        persistExecutionFrequency(formatSpecificDays(next));
-                      }}
-                      className={`flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-medium transition-colors ${
-                        selected
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:bg-muted"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {oneOffRange && (
-              <div className="flex flex-col gap-1 rounded-lg border border-border/40 bg-background/60 px-2 py-1.5">
-                <div className="flex gap-2">
-                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
-                    Desde
-                    <input
-                      type="datetime-local"
-                      value={toDateTimeLocalValue(oneOffRange.start)}
-                      onChange={(event) => updateOneOffDate("start", event.target.value)}
-                      className="h-8 w-full min-w-0 rounded border border-border/40 bg-background px-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary/50"
-                      aria-label="Fecha y hora de inicio"
-                    />
-                  </label>
-                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
-                    Hasta
-                    <input
-                      type="datetime-local"
-                      value={toDateTimeLocalValue(oneOffRange.end)}
-                      onChange={(event) => updateOneOffDate("end", event.target.value)}
-                      className="h-8 w-full min-w-0 rounded border border-border/40 bg-background px-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary/50"
-                      aria-label="Fecha y hora de fin"
-                    />
-                  </label>
-                </div>
-                <p className="text-[10px] text-muted-foreground">
-                  Horas en tu zona local. Se ejecutará una sola vez dentro del rango; no se repetirá.
-                </p>
-              </div>
-            )}
-          </div>
+          <button
+            type="button"
+            onClick={() => setExecutionSettingsOpen(true)}
+            className="flex h-10 min-w-0 flex-1 items-center gap-1.5 rounded-full bg-muted/50 px-2 text-xs text-foreground transition-colors hover:bg-muted lg:flex-none"
+            title={`Frecuencia: ${scheduleLabel(executionFrequency)}`}
+            aria-label="Configurar frecuencia y modo de ejecución"
+          >
+            <Clock className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 truncate">{scheduleLabel(executionFrequency)}</span>
+          </button>
 
-          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-full bg-muted/50 lg:flex-none">
-            <div className="flex min-w-0 items-center gap-1 px-2 py-0 text-muted-foreground">
-              <ShieldCheck className="h-4 w-4 shrink-0" />
-              <select
-                value={executionMode}
-                onChange={(event) => persistExecutionMode(event.target.value)}
-                className="h-10 w-full min-w-0 border-none bg-transparent text-base focus:outline-none lg:w-auto lg:text-sm"
-                aria-label="Modo de ejecución"
-                title="Define si el cron solo avisa o si puede mover fondos desde una bóveda autorizada"
-              >
-                {EXECUTION_MODE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={() => setExecutionSettingsOpen(true)}
+            className="flex h-10 min-w-0 flex-1 items-center gap-1.5 rounded-full bg-muted/50 px-2 text-xs text-foreground transition-colors hover:bg-muted lg:flex-none"
+            title={`Modo: ${executionModeLabel(executionMode)}`}
+            aria-label="Configurar modo de ejecución"
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 truncate">{executionModeLabel(executionMode)}</span>
+          </button>
 
           {/* On mobile the zoom controls float over the canvas instead. */}
           <div className="hidden items-center justify-end gap-2 lg:flex">
@@ -1245,6 +1102,10 @@ const BottomToolbar: React.FC = () => {
           </div>
         </div>
       </div>
+      <ExecutionSettingsModal
+        open={executionSettingsOpen}
+        onClose={() => setExecutionSettingsOpen(false)}
+      />
       <TransactionSuccessModal
         isOpen={isModalOpen}
         onClose={setIsModalOpen}
