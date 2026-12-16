@@ -1,5 +1,11 @@
 import { supabase } from "@/integrations/supabase/client";
-import { nextRunForSchedule, normalizeExecutionMode, scheduleToSeconds } from "@/lib/schedule";
+import {
+  isOneOffExpired,
+  isOneOffSchedule,
+  nextRunForSchedule,
+  normalizeExecutionMode,
+  scheduleToSeconds,
+} from "@/lib/schedule";
 import type { Workflow } from "@/lib/workflow";
 import type { OnchainEntry } from "@/lib/solana";
 import { rememberSavedWorkflow, type SavedWorkflow } from "@/lib/workflowStore";
@@ -121,14 +127,16 @@ export async function setAutomationActive({
 }: ActivationChange): Promise<WorkflowAutomationRow> {
   const effectiveSchedule = schedule || row.schedule || "manual";
   const seconds = scheduleToSeconds(effectiveSchedule);
+  const now = new Date();
 
-  if (nextActive && seconds <= 0) {
+  if (nextActive && seconds <= 0 && !isOneOffSchedule(effectiveSchedule)) {
     throw new Error(
-      "Selecciona una frecuencia distinta de manual en el editor para activar este workflow.",
+      "Selecciona una frecuencia o un rango de fechas en el editor para activar este workflow.",
     );
   }
-
-  const now = new Date();
+  if (nextActive && isOneOffExpired(effectiveSchedule, now)) {
+    throw new Error("El rango de fechas ya terminó. Elige un nuevo desde/hasta.");
+  }
   const update = nextActive
     ? {
         enabled: true,

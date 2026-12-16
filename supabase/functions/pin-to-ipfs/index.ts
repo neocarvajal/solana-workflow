@@ -17,7 +17,7 @@ const Body = z.object({
   name: z.string().min(1).max(120).optional(),
   owner_wallet: z.string(),
   signature: z.string(),
-  schedule: z.string().max(20).optional(),
+  schedule: z.string().max(80).optional(),
   workflow_id: z.string().min(1).max(80).optional(),
   execution_mode: z.enum(["manual", "notify", "vault_transfer", "vault_dca", "subscription"]).optional(),
   schedule_seconds: z.number().int().min(0).max(86400).optional(),

@@ -66,11 +66,49 @@ export const CALENDAR_FREQUENCY_LABELS: Record<string, string> = {
   monthly: "Cada mes (día 1, 09:00 UTC)",
 };
 
+export type OneOffSchedule = `once:${number}:${number}`;
+
 export type ScheduleFrequency =
   | (typeof INTERVAL_FREQUENCIES)[number]
   | (typeof CALENDAR_FREQUENCIES)[number]
   | `days:${string}`
+  | OneOffSchedule
   | "manual";
+
+/** One-off range: `once:<startEpochMs>:<endEpochMs>`. */
+export function isOneOffSchedule(
+  value: string | undefined | null,
+): value is OneOffSchedule {
+  return typeof value === "string" && /^once:\d+:\d+$/.test(value);
+}
+
+export function parseOneOffSchedule(
+  value: string | undefined | null,
+): { start: number; end: number } | null {
+  if (!isOneOffSchedule(value)) return null;
+  const [start, end] = value.slice("once:".length).split(":").map(Number);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return { start, end };
+}
+
+export function formatOneOffSchedule(
+  start: Date | number,
+  end: Date | number,
+): OneOffSchedule {
+  const startMs = start instanceof Date ? start.getTime() : start;
+  const endMs = end instanceof Date ? end.getTime() : end;
+  const safeStart = Number.isFinite(startMs) ? startMs : Date.now();
+  const safeEnd = Number.isFinite(endMs) && endMs > safeStart ? endMs : safeStart + 3_600_000;
+  return `once:${safeStart}:${safeEnd}`;
+}
+
+export function isOneOffExpired(
+  schedule: string | undefined | null,
+  at: Date = new Date(),
+): boolean {
+  const range = parseOneOffSchedule(schedule);
+  return !!range && Number.isFinite(at.getTime()) && at.getTime() > range.end;
+}
 
 const SCHEDULE_SECONDS: Record<string, number> = {
   "30s": 30,
@@ -128,12 +166,12 @@ export function normalizeScheduleFrequency(value: unknown): ScheduleFrequency {
   ) {
     return value as ScheduleFrequency;
   }
-  if (isSpecificDaysFrequency(value)) return value;
+  if (isSpecificDaysFrequency(value) || isOneOffSchedule(value)) return value;
   return "15m";
 }
 
 export function scheduleToSeconds(schedule: string | undefined | null): number {
-  if (!schedule || schedule === "manual") return 0;
+  if (!schedule || schedule === "manual" || isOneOffSchedule(schedule)) return 0;
   // Calendar schedules use next_run_at for the exact moment. This value is
   // only the polling fallback used by the database when claiming due rows.
   if (isCalendarFrequency(schedule)) return 86400;
@@ -192,6 +230,15 @@ export function nextRunForSchedule(
   from: Date = new Date(),
 ): Date {
   const reference = Number.isFinite(from.getTime()) ? from : new Date();
+  const oneOff = parseOneOffSchedule(schedule);
+  if (oneOff) {
+    if (reference.getTime() < oneOff.start) return new Date(oneOff.start);
+    if (reference.getTime() <= oneOff.end) {
+      return new Date(Math.max(reference.getTime(), oneOff.start));
+    }
+    // Expired range: let the dispatcher expire the row instead of looping.
+    return new Date(oneOff.end);
+  }
   if (schedule === "monthly") {
     const first = new Date(
       Date.UTC(
@@ -223,6 +270,10 @@ export function scheduleMatches(
   schedule: string | undefined | null,
   when: Date,
 ): boolean {
+  const oneOff = parseOneOffSchedule(schedule);
+  if (oneOff) {
+    return when.getTime() >= oneOff.start && when.getTime() <= oneOff.end;
+  }
   if (!isCalendarFrequency(schedule)) return true;
   if (
     when.getUTCHours() !== CALENDAR_HOUR_UTC ||
@@ -236,9 +287,19 @@ export function scheduleMatches(
   return !!days && days.includes(isoWeekday(when));
 }
 
+function formatUtcShort(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getUTCDate())}/${pad(date.getUTCMonth() + 1)}/${date.getUTCFullYear()} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())} UTC`;
+}
+
 export function scheduleLabel(schedule: string | undefined | null): string {
   if (!schedule) return "Sin frecuencia";
   if (schedule === "manual") return "Manual";
+  const oneOff = parseOneOffSchedule(schedule);
+  if (oneOff) {
+    return `Manual: ${formatUtcShort(oneOff.start)} – ${formatUtcShort(oneOff.end)} (una vez)`;
+  }
   if (schedule === "daily") return "Cada día (09:00 UTC)";
   if (schedule === "weekdays") return "Lunes a viernes (09:00 UTC)";
   if (schedule === "weekly") return "Cada semana (lunes 09:00 UTC)";

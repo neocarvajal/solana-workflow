@@ -40,9 +40,12 @@ import {
   EXECUTION_MODE_OPTIONS,
   INTERVAL_FREQUENCIES,
   INTERVAL_FREQUENCY_LABELS,
+  formatOneOffSchedule,
   formatSpecificDays,
+  isOneOffSchedule,
   isSpecificDaysFrequency,
   nextRunForSchedule,
+  parseOneOffSchedule,
   parseSpecificDays,
   scheduleLabel,
   scheduleToSeconds,
@@ -69,6 +72,13 @@ const WEEKDAY_OPTIONS = [
   { day: 6, label: "S" },
   { day: 7, label: "D" },
 ];
+
+/** `datetime-local` expects local wall-clock time, not a UTC ISO string. */
+function toDateTimeLocalValue(ms: number): string {
+  const date = new Date(ms);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 function mainnetWarningAcknowledged(): boolean {
   if (typeof window === "undefined") return false;
@@ -949,6 +959,21 @@ const BottomToolbar: React.FC = () => {
   }
   };
 
+  const oneOffRange = parseOneOffSchedule(executionFrequency);
+  const updateOneOffDate = (field: "start" | "end", value: string) => {
+    const ms = new Date(value).getTime();
+    if (!Number.isFinite(ms)) return;
+    let start = oneOffRange?.start ?? Date.now() + 3_600_000;
+    let end = oneOffRange?.end ?? start + 3_600_000;
+    if (field === "start") {
+      start = ms;
+      if (end <= start) end = start + 3_600_000;
+    } else {
+      end = ms;
+      if (end <= start) start = end - 3_600_000;
+    }
+    persistExecutionFrequency(formatOneOffSchedule(start, end));
+  };
   const isWorkflowActive = Boolean(
     activationRow?.enabled && activationRow?.automation_status === "active",
   );
@@ -1078,7 +1103,15 @@ const BottomToolbar: React.FC = () => {
                 <Clock className="h-4 w-4 shrink-0" />
                 <select
                   value={executionFrequency}
-                  onChange={(event) => persistExecutionFrequency(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    if (value === "manual") {
+                      const start = Date.now() + 3_600_000;
+                      persistExecutionFrequency(formatOneOffSchedule(start, start + 3_600_000));
+                      return;
+                    }
+                    persistExecutionFrequency(value);
+                  }}
                   className="h-10 w-full min-w-0 border-none bg-transparent text-base focus:outline-none lg:w-auto lg:text-sm"
                   aria-label="Frecuencia de ejecución"
                   title={`Frecuencia del workflow: ${scheduleLabel(executionFrequency)}`}
@@ -1102,7 +1135,9 @@ const BottomToolbar: React.FC = () => {
                       Días específicos (09:00 UTC)
                     </option>
                   </optgroup>
-                  <option value="manual">Manual</option>
+                  <option value={isOneOffSchedule(executionFrequency) ? executionFrequency : "manual"}>
+                    Manual (elegir desde/hasta)
+                  </option>
                 </select>
               </div>
             </div>
@@ -1135,6 +1170,35 @@ const BottomToolbar: React.FC = () => {
                     </button>
                   );
                 })}
+              </div>
+            )}
+            {oneOffRange && (
+              <div className="flex flex-col gap-1 rounded-lg border border-border/40 bg-background/60 px-2 py-1.5">
+                <div className="flex gap-2">
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+                    Desde
+                    <input
+                      type="datetime-local"
+                      value={toDateTimeLocalValue(oneOffRange.start)}
+                      onChange={(event) => updateOneOffDate("start", event.target.value)}
+                      className="h-8 w-full min-w-0 rounded border border-border/40 bg-background px-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary/50"
+                      aria-label="Fecha y hora de inicio"
+                    />
+                  </label>
+                  <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-[10px] text-muted-foreground">
+                    Hasta
+                    <input
+                      type="datetime-local"
+                      value={toDateTimeLocalValue(oneOffRange.end)}
+                      onChange={(event) => updateOneOffDate("end", event.target.value)}
+                      className="h-8 w-full min-w-0 rounded border border-border/40 bg-background px-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary/50"
+                      aria-label="Fecha y hora de fin"
+                    />
+                  </label>
+                </div>
+                <p className="text-[10px] text-muted-foreground">
+                  Horas en tu zona local. Se ejecutará una sola vez dentro del rango; no se repetirá.
+                </p>
               </div>
             )}
           </div>
