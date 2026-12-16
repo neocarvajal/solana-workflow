@@ -3,8 +3,10 @@ import { nodesToWorkflow, workflowToNodes } from "./workflow";
 import {
   DEFAULT_EXECUTION_MODE,
   normalizeExecutionMode,
+  normalizeScheduleFrequency,
   scheduleToSeconds,
   type ExecutionMode,
+  type ScheduleFrequency,
 } from "./schedule";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -167,31 +169,21 @@ export function saveSettings(s: Partial<AppSettings>) {
 
 /* ── Global execution frequency ───────────────────────────── */
 const EXECUTION_FREQUENCY_KEY = "solflows_execution_frequency";
-export type ExecutionFrequency =
-  | "30s" | "1m" | "2m" | "5m" | "15m" | "30m" | "1h" | "6h" | "24h" | "manual";
+/** Kept as an alias for existing imports; cadence values live in schedule.ts. */
+export type ExecutionFrequency = ScheduleFrequency;
+const DEFAULT_EXECUTION_FREQUENCY: ScheduleFrequency = "15m";
 
-const EXECUTION_FREQUENCIES: ExecutionFrequency[] = [
-  "30s", "1m", "2m", "5m", "15m", "30m", "1h", "6h", "24h", "manual",
-];
-const DEFAULT_EXECUTION_FREQUENCY: ExecutionFrequency = "15m";
-
-type FrequencyListener = (value: ExecutionFrequency) => void;
+type FrequencyListener = (value: ScheduleFrequency) => void;
 const frequencyListeners = new Set<FrequencyListener>();
-let executionFrequency: ExecutionFrequency | null = null;
+let executionFrequency: ScheduleFrequency | null = null;
 
-function normalizeExecutionFrequency(value: unknown): ExecutionFrequency {
-  return EXECUTION_FREQUENCIES.includes(value as ExecutionFrequency)
-    ? (value as ExecutionFrequency)
-    : DEFAULT_EXECUTION_FREQUENCY;
-}
-
-export function getExecutionFrequency(): ExecutionFrequency {
+export function getExecutionFrequency(): ScheduleFrequency {
   if (executionFrequency) return executionFrequency;
   try {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem(EXECUTION_FREQUENCY_KEY);
       if (saved) {
-        executionFrequency = normalizeExecutionFrequency(saved);
+        executionFrequency = normalizeScheduleFrequency(saved);
         return executionFrequency;
       }
     }
@@ -204,7 +196,7 @@ export function setExecutionFrequency(
   value: string,
   options: { sync?: boolean } = {},
 ) {
-  const next = normalizeExecutionFrequency(value);
+  const next = normalizeScheduleFrequency(value);
   executionFrequency = next;
   try {
     if (typeof window !== "undefined") {
@@ -317,11 +309,13 @@ export function setWorkflowId(value: string | null | undefined) {
 }
 
 function withAutomationMeta(wf: Workflow): Workflow {
-  const schedule = wf.schedule || getExecutionFrequency();
+  const schedule = wf.schedule
+    ? normalizeScheduleFrequency(wf.schedule)
+    : getExecutionFrequency();
   return {
     ...wf,
     schedule,
-    scheduleSeconds: wf.scheduleSeconds ?? scheduleToSeconds(schedule),
+    scheduleSeconds: scheduleToSeconds(schedule),
     executionMode: wf.executionMode || getExecutionMode(),
     workflowId: wf.workflowId || getWorkflowId(),
   };

@@ -1,5 +1,10 @@
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { createClient } from "npm:@supabase/supabase-js@2";
+import {
+  isCalendarFrequency,
+  nextRunForSchedule,
+  scheduleMatches,
+} from "../_shared/schedule.ts";
 
 type ClaimedWorkflow = {
   id: string;
@@ -63,8 +68,19 @@ Deno.serve(async (req) => {
     let status = "executed";
     let errorMessage: string | null = null;
     let output: unknown = null;
+    const calendarSchedule = isCalendarFrequency(row.schedule);
+    const scheduledAt = new Date(row.scheduled_for);
+    const invalidCalendarSlot =
+      calendarSchedule &&
+      (!Number.isFinite(scheduledAt.getTime()) ||
+        !scheduleMatches(row.schedule, scheduledAt));
 
-    try {
+    if (invalidCalendarSlot) {
+      // Legacy rows can carry a next_run_at that no longer matches the
+      // calendar cadence. Do not run them at the wrong time; reschedule below.
+      status = "skipped";
+      output = { note: "Horario de calendario no válido; se reprogramó." };
+    } else try {
       if (!row.workflow_json || typeof row.workflow_json !== "object") {
         throw new Error("Workflow JSON is missing");
       }
@@ -105,6 +121,19 @@ Deno.serve(async (req) => {
       p_status: status,
       p_error: errorMessage,
     });
+
+    if (calendarSchedule) {
+      // claim_due_workflows only has seconds granularity. Pin calendar rows to
+      // their exact next slot (09:00 UTC) so they do not drift every run.
+      const nextRunAt = nextRunForSchedule(row.schedule, new Date()).toISOString();
+      const { error: rescheduleError } = await sb
+        .from("workflows")
+        .update({ next_run_at: nextRunAt })
+        .eq("id", row.id);
+      if (rescheduleError) {
+        console.error("calendar reschedule failed", rescheduleError);
+      }
+    }
 
     const { error: executionError } = await sb
       .from("workflow_executions")

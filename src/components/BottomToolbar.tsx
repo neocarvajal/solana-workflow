@@ -35,7 +35,16 @@ import {
   getScheduledRunState, subscribeScheduledRun, type ScheduledRunState,
 } from '@/lib/workflowStore';
 import {
+  CALENDAR_FREQUENCIES,
+  CALENDAR_FREQUENCY_LABELS,
   EXECUTION_MODE_OPTIONS,
+  INTERVAL_FREQUENCIES,
+  INTERVAL_FREQUENCY_LABELS,
+  formatSpecificDays,
+  isSpecificDaysFrequency,
+  nextRunForSchedule,
+  parseSpecificDays,
+  scheduleLabel,
   scheduleToSeconds,
   type ExecutionMode,
 } from '@/lib/schedule';
@@ -50,6 +59,16 @@ import { useRouter } from 'next/router';
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
+
+const WEEKDAY_OPTIONS = [
+  { day: 1, label: "L" },
+  { day: 2, label: "M" },
+  { day: 3, label: "X" },
+  { day: 4, label: "J" },
+  { day: 5, label: "V" },
+  { day: 6, label: "S" },
+  { day: 7, label: "D" },
+];
 
 function mainnetWarningAcknowledged(): boolean {
   if (typeof window === "undefined") return false;
@@ -787,7 +806,7 @@ const BottomToolbar: React.FC = () => {
     const workflowName = (wf.name && wf.name.trim() !== "") ? wf.name : "Untitled Workflow";
     const automationStatus = schedule !== "manual" ? "active" : "inactive";
     const nextRunAt = automationStatus === "active"
-      ? new Date(Date.now() + scheduleSeconds * 1000).toISOString()
+      ? nextRunForSchedule(schedule).toISOString()
       : null;
     const publishableWorkflow = {
       ...wf,
@@ -806,6 +825,7 @@ const BottomToolbar: React.FC = () => {
       workflow_id: workflowId,
       execution_mode: executionMode,
       schedule_seconds: scheduleSeconds,
+      next_run_at: nextRunAt,
     };
 
     // 2. Llamada a Supabase (IPFS)
@@ -1052,28 +1072,71 @@ const BottomToolbar: React.FC = () => {
           </div>
 
           <div className="flex w-full min-w-0 items-stretch gap-2 lg:w-auto lg:justify-end">
-          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-full bg-muted/50 lg:flex-none">
-            <div className="flex min-w-0 items-center gap-1 px-2 py-0 text-muted-foreground">
-              <Clock className="h-4 w-4 shrink-0" />
-              <select
-                value={executionFrequency}
-                onChange={(event) => persistExecutionFrequency(event.target.value)}
-                className="h-10 w-full min-w-0 border-none bg-transparent text-base focus:outline-none lg:w-auto lg:text-sm"
-                aria-label="Frecuencia de ejecución"
-                title="Frecuencia con la que se ejecutará el workflow publicado on-chain"
-              >
-                <option value="30s">30 segundos</option>
-                <option value="1m">1 minuto</option>
-                <option value="2m">2 minutos</option>
-                <option value="5m">5 minutos</option>
-                <option value="15m">15 minutos</option>
-                <option value="30m">30 minutos</option>
-                <option value="1h">1 hora</option>
-                <option value="6h">6 horas</option>
-                <option value="24h">1 día</option>
-                <option value="manual">Manual</option>
-              </select>
+          <div className="flex min-w-0 flex-1 flex-col gap-1 lg:flex-none">
+            <div className="flex min-w-0 items-center gap-1 rounded-full bg-muted/50">
+              <div className="flex min-w-0 items-center gap-1 px-2 py-0 text-muted-foreground">
+                <Clock className="h-4 w-4 shrink-0" />
+                <select
+                  value={executionFrequency}
+                  onChange={(event) => persistExecutionFrequency(event.target.value)}
+                  className="h-10 w-full min-w-0 border-none bg-transparent text-base focus:outline-none lg:w-auto lg:text-sm"
+                  aria-label="Frecuencia de ejecución"
+                  title={`Frecuencia del workflow: ${scheduleLabel(executionFrequency)}`}
+                >
+                  <optgroup label="Intervalos regulares">
+                    {INTERVAL_FREQUENCIES.map((value) => (
+                      <option key={value} value={value}>
+                        {INTERVAL_FREQUENCY_LABELS[value]}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Calendario">
+                    {CALENDAR_FREQUENCIES.map((value) => (
+                      <option key={value} value={value}>
+                        {CALENDAR_FREQUENCY_LABELS[value]}
+                      </option>
+                    ))}
+                    <option
+                      value={isSpecificDaysFrequency(executionFrequency) ? executionFrequency : "days:1"}
+                    >
+                      Días específicos (09:00 UTC)
+                    </option>
+                  </optgroup>
+                  <option value="manual">Manual</option>
+                </select>
+              </div>
             </div>
+            {isSpecificDaysFrequency(executionFrequency) && (
+              <div
+                className="flex items-center justify-center gap-1 rounded-full border border-border/40 bg-background/60 px-2 py-1"
+                aria-label="Días específicos de ejecución"
+              >
+                {WEEKDAY_OPTIONS.map(({ day, label }) => {
+                  const selected = parseSpecificDays(executionFrequency).includes(day);
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => {
+                        const current = parseSpecificDays(executionFrequency);
+                        const next = selected
+                          ? current.filter((value) => value !== day)
+                          : [...current, day];
+                        persistExecutionFrequency(formatSpecificDays(next));
+                      }}
+                      className={`flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-medium transition-colors ${
+                        selected
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:bg-muted"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="flex min-w-0 flex-1 items-center gap-1 rounded-full bg-muted/50 lg:flex-none">

@@ -49,7 +49,19 @@ import { PublicKey } from "@solana/web3.js";
 import { notifyTxSuccess } from "@/lib/tx-toast";
 import { solscanUrl } from "@/lib/solana";
 import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from "./AlertMessageEditor";
-import { getFlowNodes } from "@/lib/workflowStore";
+import {
+  getExecutionFrequency,
+  getExecutionMode,
+  getFlowNodes,
+  subscribeExecutionFrequency,
+  subscribeExecutionMode,
+} from "@/lib/workflowStore";
+import {
+  executionModeLabel,
+  scheduleLabel,
+  type ExecutionMode,
+  type ScheduleFrequency,
+} from "@/lib/schedule";
 import NodeVaultSection from "./NodeVaultSection";
 import SwapVaultSetup from "./SwapVaultSetup";
 
@@ -113,16 +125,6 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       placeholder: "e.g. 5",
       description: "Fires when the absolute 24h price change is at least this percentage, up or down",
     },
-    {
-      key: "interval", label: "Check interval", type: "select", description: "How often to check the price. Match the global execution frequency when publishing on-chain.",
-      options: [
-        { value: "30s", label: "Every 30 seconds" },
-        { value: "1m", label: "Every minute" },
-        { value: "2m", label: "Every 2 minutes" },
-        { value: "5m", label: "Every 5 minutes" },
-        { value: "15m", label: "Every 15 minutes" },
-      ]
-    },
   ],
 
   dexscreener_pair: [
@@ -179,22 +181,8 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     { key: "value", label: "Umbral", type: "number", placeholder: "0" },
   ],
 
-  schedule: [
-    {
-      key: "every", label: "Run Every", type: "select", description: "How often the workflow runs. Match the global execution frequency when publishing on-chain.",
-      options: [
-        { value: "30s", label: "Every 30 seconds" },
-        { value: "1m", label: "Every minute" },
-        { value: "2m", label: "Every 2 minutes" },
-        { value: "5m", label: "Every 5 minutes" },
-        { value: "15m", label: "Every 15 minutes" },
-        { value: "30m", label: "Every 30 minutes" },
-        { value: "1h", label: "Every hour" },
-        { value: "6h", label: "Every 6 hours" },
-        { value: "24h", label: "Every day" },
-      ]
-    },
-  ],
+  // Cadence is global (bottom toolbar). No per-node frequency fields.
+  schedule: [],
 
   webhook: [
     { key: "path", label: "Webhook Path", type: "text", placeholder: "/solana-event" },
@@ -392,6 +380,10 @@ const NodeSettingsModal: React.FC<{
 
     let merged = { ...defaults, ...incoming };
 
+    // Legacy cadence params are no longer editable: the global selector wins.
+    delete merged.interval;
+    delete merged.every;
+
     if (merged.fromAsset) {
       merged.asset = merged.fromAsset;
       delete merged.fromAsset;
@@ -405,6 +397,12 @@ const NodeSettingsModal: React.FC<{
 
   const [params, setParams] = useState<Record<string, any>>(() =>
     mergeParams(node.params)
+  );
+  const [globalFrequency, setGlobalFrequency] = useState<ScheduleFrequency>(() =>
+    getExecutionFrequency(),
+  );
+  const [globalMode, setGlobalMode] = useState<ExecutionMode>(() =>
+    getExecutionMode(),
   );
   const [testingAlert, setTestingAlert] = useState(false);
   const [channelHealth, setChannelHealth] = useState<Record<string, unknown> | null>(null);
@@ -443,6 +441,15 @@ const NodeSettingsModal: React.FC<{
   useEffect(() => {
     return () => {
       if (saveCloseTimer.current) clearTimeout(saveCloseTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribeFrequency = subscribeExecutionFrequency(setGlobalFrequency);
+    const unsubscribeMode = subscribeExecutionMode(setGlobalMode);
+    return () => {
+      unsubscribeFrequency();
+      unsubscribeMode();
     };
   }, []);
 
@@ -776,9 +783,23 @@ const NodeSettingsModal: React.FC<{
           onSubmit={handleSubmit}
           className="flex-1 overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:p-5"
         >
+          <section className="mb-4 rounded-xl border border-sky-500/25 bg-sky-500/5 p-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Ejecución global
+            </p>
+            <p className="mt-1 text-xs text-foreground">
+              Frecuencia: <span className="font-medium">{scheduleLabel(globalFrequency)}</span>
+              {" · "}Modo: <span className="font-medium">{executionModeLabel(globalMode)}</span>
+            </p>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              Se aplica a todos los nodos. Cámbialo en los selectores de la barra inferior; los
+              disparadores ya no tienen un intervalo propio.
+            </p>
+          </section>
+
           {visibleFields.length === 0 ? (
             <div className="text-sm text-muted-foreground text-center py-8">
-              This module has no configurable parameters.
+              Este nodo no tiene parámetros propios: usa la frecuencia y el modo globales.
             </div>
           ) : (
             <div className="space-y-5">

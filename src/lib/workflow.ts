@@ -44,7 +44,7 @@ export interface ModuleDef {
 export const TRIGGER_MODULES: ModuleDef[] = [
   {
     type: "price_monitor", kind: "trigger", name: "Price Monitor", description: "Vigila el precio de un token y dispara el flujo", color: "#14F195", icon: LineChart,
-    defaultParams: { asset: "SOL", condition: "below", value: 80, interval: "1m" }
+    defaultParams: { asset: "SOL", condition: "below", value: 80 }
   },
   {
     type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Vigila un par de DEX en DexScreener", color: "#FF6B6B", icon: Activity,
@@ -55,8 +55,8 @@ export const TRIGGER_MODULES: ModuleDef[] = [
     defaultParams: { poolId: "", mintA: "", mintB: "", metric: "price", condition: "below", value: 0 }
   },
   {
-    type: "schedule", kind: "trigger", name: "Schedule", description: "Ejecuta el flujo cada cierto intervalo", color: "#FFB020", icon: Clock,
-    defaultParams: { every: "15m" }
+    type: "schedule", kind: "trigger", name: "Schedule", description: "Ejecuta el flujo según la frecuencia global", color: "#FFB020", icon: Clock,
+    defaultParams: {}
   },
   {
     type: "webhook", kind: "trigger", name: "Webhook In", description: "Punto de entrada HTTP para eventos externos", color: "#D85A6A", icon: Webhook,
@@ -231,6 +231,14 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
   return nodes;
 }
 
+/** Cadence is global now; legacy node-level values must not be published. */
+function withoutLegacyCadence(params: Record<string, any>): Record<string, any> {
+  const clean = { ...params };
+  delete clean.interval;
+  delete clean.every;
+  return clean;
+}
+
 export function nodesToWorkflow(name: string, nodes: FlowNode[]): Workflow | null {
   if (nodes.length === 0) return null;
   const [first, ...rest] = nodes;
@@ -244,11 +252,11 @@ export function nodesToWorkflow(name: string, nodes: FlowNode[]): Workflow | nul
     workflowId: getWorkflowId(),
     trigger: {
       type: first.module.type as TriggerType,
-      params: { ...first.params, _pos: { x: first.x, y: first.y } },
+      params: { ...withoutLegacyCadence(first.params), _pos: { x: first.x, y: first.y } },
     },
     steps: rest.map((n) => ({
       type: n.module.type as StepType,
-      params: { ...n.params, _pos: { x: n.x, y: n.y } },
+      params: { ...withoutLegacyCadence(n.params), _pos: { x: n.x, y: n.y } },
     })),
   };
 }

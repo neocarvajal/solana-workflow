@@ -9,7 +9,7 @@ import { z } from "npm:zod@3.23.8";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import nacl from "npm:tweetnacl@1.0.3";
 import bs58 from "npm:bs58@6.0.0";
-import { normalizeExecutionMode, scheduleToSeconds } from "../_shared/schedule.ts";
+import { nextRunForSchedule, normalizeExecutionMode, scheduleToSeconds } from "../_shared/schedule.ts";
 import { walletGroupName } from "../_shared/pinata.ts";
 
 const Body = z.object({
@@ -21,6 +21,7 @@ const Body = z.object({
   workflow_id: z.string().min(1).max(80).optional(),
   execution_mode: z.enum(["manual", "notify", "vault_transfer", "vault_dca", "subscription"]).optional(),
   schedule_seconds: z.number().int().min(0).max(86400).optional(),
+  next_run_at: z.string().datetime().nullable().optional(),
 });
 
 const PINATA_JWT = Deno.env.get("PINATA_JWT");
@@ -164,9 +165,11 @@ Deno.serve(async (req) => {
     );
     const scheduleSeconds = parsed.data.schedule_seconds ?? scheduleToSeconds(schedule);
     const automationStatus = schedule !== "manual" ? "active" : "inactive";
-    const nextRunAt = automationStatus === "active"
-      ? new Date(Date.now() + scheduleSeconds * 1000).toISOString()
-      : null;
+    const nextRunAt = automationStatus !== "active"
+      ? null
+      : parsed.data.next_run_at === null
+        ? null
+        : parsed.data.next_run_at ?? nextRunForSchedule(schedule).toISOString();
     const pinnedJson = {
       ...json,
       schedule,

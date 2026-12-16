@@ -1,5 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
-import { normalizeExecutionMode, scheduleToSeconds } from "@/lib/schedule";
+import { nextRunForSchedule, normalizeExecutionMode, scheduleToSeconds } from "@/lib/schedule";
 import type { Workflow } from "@/lib/workflow";
 import type { OnchainEntry } from "@/lib/solana";
 import { rememberSavedWorkflow, type SavedWorkflow } from "@/lib/workflowStore";
@@ -133,9 +133,7 @@ export async function setAutomationActive({
     ? {
         enabled: true,
         automation_status: "active",
-        next_run_at: new Date(
-          now.getTime() + Math.max(seconds, 30) * 1000,
-        ).toISOString(),
+        next_run_at: nextRunForSchedule(effectiveSchedule, now).toISOString(),
         failure_count: 0,
         last_error: null,
         lease_until: null,

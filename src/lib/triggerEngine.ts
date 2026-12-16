@@ -185,11 +185,12 @@ export class TriggerEngine {
     };
   }
 
-  private async evaluateSchedule(params: any): Promise<TriggerEvaluation> {
+  private async evaluateSchedule(_params: any): Promise<TriggerEvaluation> {
     return {
       triggered: true,
       data: {
-        schedule: params.every || params.cron || "manual",
+        // Cadence comes from the global scheduler, not from node params.
+        schedule: "global",
       },
     };
   }
