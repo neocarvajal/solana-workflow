@@ -1,6 +1,8 @@
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { deliverAlert, resolveAlertMessage } from "../_shared/alerts.ts";
+import { executeHttpStep, summarizeHttpOutputForLog } from "../_shared/http.ts";
+import { resolveTemplates } from "../_shared/template.ts";
 import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
@@ -217,9 +219,20 @@ Deno.serve(async (req) => {
       triggerData = { manual: true };
     }
 
+    const executionContext: Record<string, unknown> = {
+      ...triggerData,
+      trigger: { ...(triggerData || {}) },
+      http: null,
+      steps: [] as Array<Record<string, unknown> | null>,
+      last: null as Record<string, unknown> | null,
+      workflow: workflow.name,
+    };
+
     if (!triggered) {
       logs.push({ result: "condition_not_met" });
     } else {
+      executionContext.steps[0] = { type: t.type, kind: "trigger", ok: true, data: { ...(triggerData || {}) } };
+      executionContext.last = executionContext.steps[0];
       for (const [stepIndex, step] of workflow.steps.entries()) {
         if (stopProcessing) break;
         try {
@@ -587,9 +600,13 @@ Deno.serve(async (req) => {
               txContext.txSignature = lastExecutedTx.signature;
             }
             const variables = {
+              ...executionContext,
               ...triggerData,
               ...txContext,
-              trigger: triggerData,
+              trigger: { ...(triggerData || {}) },
+              http: executionContext.http,
+              steps: executionContext.steps,
+              last: executionContext.last,
               workflow: workflow.name,
             };
             const alert = await deliverAlert({
@@ -660,12 +677,42 @@ Deno.serve(async (req) => {
               message: alert.message,
             });
           } else if (step.type === "http_request") {
-            const r = await fetch(step.params.url, {
-              method: step.params.method || "GET",
-              body: step.params.body ? JSON.stringify(step.params.body) : undefined,
-              headers: step.params.body ? { "Content-Type": "application/json" } : undefined,
+            const httpOutput = await executeHttpStep(
+              {
+                method: String(step.params.method || "GET"),
+                url: String(step.params.url || ""),
+                body: step.params.body,
+                headers: (step.params.headers && typeof step.params.headers === "object" && !Array.isArray(step.params.headers))
+                  ? (step.params.headers as Record<string, string>)
+                  : undefined,
+              },
+              executionContext,
+            );
+
+            executionContext.http = httpOutput;
+            const stepOutput = { type: "http_request", stepIndex, ...httpOutput };
+            executionContext.steps[stepIndex] = stepOutput;
+            executionContext.last = stepOutput;
+
+            logs.push({
+              step: "http_request",
+              stepIndex,
+              ok: httpOutput.ok,
+              status: httpOutput.status,
+              statusText: httpOutput.statusText,
+              url: httpOutput.url,
+              method: httpOutput.method,
+              durationMs: httpOutput.durationMs,
+              truncated: httpOutput.truncated,
+              json: httpOutput.json,
+              bodyText: httpOutput.bodyText.slice(0, 500),
+              error: httpOutput.error,
+              preview: summarizeHttpOutputForLog(httpOutput),
             });
-            logs.push({ step: "http_request", status: r.status });
+
+            if (!httpOutput.ok) {
+              throw new Error(httpOutput.error || `HTTP ${httpOutput.status} al llamar ${httpOutput.url}`);
+            }
           } else if (step.type === "dexscreener_lookup") {
             const data = await getDexPair(step.params.pairAddress);
             logs.push({ step: "dexscreener_lookup", pair: data?.pairs?.[0]?.baseToken });
@@ -721,9 +768,23 @@ Deno.serve(async (req) => {
               url: "https://raydium.io/portfolio",
             });
           } else if (step.type === "ai_decision") {
-            logs.push({ step: "ai_decision", prompt: step.params.prompt, note: "Pendiente: conectar con el gateway de IA." });
+            const prompt = String(resolveTemplates(String(step.params.prompt || ""), executionContext));
+            const output = { type: "ai_decision", stepIndex, ok: true, prompt, note: "Pendiente: conectar con el gateway de IA." };
+            executionContext.steps[stepIndex] = output;
+            executionContext.last = output;
+            logs.push({ step: "ai_decision", stepIndex, prompt, note: "Pendiente: conectar con el gateway de IA." });
           } else {
             logs.push({ step: step.type, skipped: true });
+          }
+
+          // Publica la salida del paso en el contexto para plantillas {{steps.n...}} / {{last...}}.
+          if (!executionContext.steps[stepIndex]) {
+            const matching = [...logs].reverse().find((entry) => entry?.step === step.type);
+            if (matching) {
+              const stepOutput = { ...matching, type: step.type, stepIndex };
+              executionContext.steps[stepIndex] = stepOutput;
+              executionContext.last = stepOutput;
+            }
           }
         } catch (e) {
           logs.push({ step: step.type, stepIndex, error: String(e) });

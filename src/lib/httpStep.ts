@@ -1,0 +1,101 @@
+import { resolveTemplates, type TemplateContext } from "./template";
+
+export const HTTP_BODY_LIMIT_BYTES = 256 * 1024;
+export const HTTP_TIMEOUT_MS = 15_000;
+
+export type HttpStepOutput = {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  bodyText: string;
+  json: unknown | null;
+  durationMs: number;
+  truncated: boolean;
+  error?: string;
+};
+
+export type HttpStepParams = {
+  method?: string;
+  url?: string;
+  body?: unknown;
+  headers?: Record<string, string>;
+};
+
+const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "DELETE", "PATCH"]);
+
+export function normalizeHttpMethod(value: unknown): string {
+  const method = String(value || "GET").toUpperCase();
+  return ALLOWED_METHODS.has(method) ? method : "GET";
+}
+
+export function isEmptyBody(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value === "string") return value.trim() === "";
+  if (typeof value === "object" && !Array.isArray(value)) {
+    return Object.keys(value as Record<string, unknown>).length === 0;
+  }
+  return false;
+}
+
+export function truncateBodyText(text: string, limitBytes = HTTP_BODY_LIMIT_BYTES): { text: string; truncated: boolean } {
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(text);
+  if (bytes.length <= limitBytes) return { text, truncated: false };
+  const sliced = bytes.slice(0, limitBytes);
+  return { text: new TextDecoder().decode(sliced), truncated: true };
+}
+
+export function parseJsonBody(text: string): unknown | null {
+  if (!text.trim()) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveHttpParams(
+  params: HttpStepParams,
+  context: TemplateContext,
+): { method: string; url: string; body: unknown; headers: Record<string, string> } {
+  const resolved = resolveTemplates(
+    {
+      method: params.method ?? "GET",
+      url: params.url ?? "",
+      body: params.body,
+      headers: params.headers ?? {},
+    },
+    context,
+  );
+
+  const method = normalizeHttpMethod(resolved.method);
+  const url = String(resolved.url || "").trim();
+  const headers = (resolved.headers && typeof resolved.headers === "object" && !Array.isArray(resolved.headers))
+    ? Object.fromEntries(
+        Object.entries(resolved.headers as Record<string, unknown>)
+          .filter(([, v]) => v !== undefined && v !== null)
+          .map(([k, v]) => [String(k), String(v)]),
+      )
+    : {};
+
+  return { method, url, body: resolved.body, headers };
+}
+
+export function buildHttpErrorMessage(output: Pick<HttpStepOutput, "status" | "statusText" | "url" | "error" | "truncated" | "json" | "bodyText">): string {
+  if (output.error) return output.error;
+  const base = `HTTP ${output.status}${output.statusText ? ` ${output.statusText}` : ""} al llamar ${output.url}`;
+  if (output.truncated) return `${base} (respuesta truncada)`;
+  return base;
+}
+
+export function summarizeHttpOutputForLog(output: HttpStepOutput): string {
+  const previewSource = output.json !== null
+    ? JSON.stringify(output.json)
+    : output.bodyText;
+  const preview = previewSource.replace(/\s+/g, " ").trim().slice(0, 180);
+  const suffix = preview ? ` — ${preview}${previewSource.length > 180 ? "…" : ""}` : "";
+  return `${output.method} ${output.url} → ${output.status}${suffix}`;
+}

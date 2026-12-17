@@ -50,6 +50,8 @@ import TransactionSuccessModal from './TransactionSuccessModal';
 import { TriggerEngine } from "@/lib/triggerEngine";
 import { sendAlert } from "@/lib/alerts";
 import { useRouter } from 'next/router';
+import { resolveHttpParams, summarizeHttpOutputForLog, type HttpStepOutput } from "@/lib/httpStep";
+import { resolveTemplates, type TemplateContext } from "@/lib/template";
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
@@ -351,6 +353,23 @@ const BottomToolbar: React.FC = () => {
     let simulatedTxSnapshot = null;
     let activeNodeId: string | null = null;
     let triggerVariables: Record<string, unknown> = {};
+    const executionContext: TemplateContext & {
+      trigger: Record<string, unknown>;
+      http: HttpStepOutput | null;
+      steps: Array<Record<string, unknown> | null>;
+      last: Record<string, unknown> | null;
+    } = {
+      trigger: {},
+      http: null,
+      steps: [],
+      last: null,
+    };
+    const syncExecutionContext = () => {
+      // Keep flat trigger fields for backward compat ({{price}}, {{asset}}, etc.)
+      Object.assign(executionContext, triggerVariables);
+      executionContext.trigger = { ...triggerVariables };
+      executionContext.workflow = getScenarioName();
+    };
     let lastExecutedTx: { index: number; signature: string } | null = null;
 
     try {
@@ -376,6 +395,14 @@ const BottomToolbar: React.FC = () => {
           }
 
           triggerVariables = evaluation.data;
+          syncExecutionContext();
+          executionContext.steps[i] = {
+            type: node.module.type,
+            kind: "trigger",
+            ok: true,
+            data: { ...evaluation.data },
+          };
+          executionContext.last = executionContext.steps[i];
           toast.success("¡Condición del trigger cumplida!");
 
         } else {
@@ -471,9 +498,19 @@ const BottomToolbar: React.FC = () => {
               simulatedTxSnapshot = { signature, actionType: "send_transaction" };
               setLastTxData(simulatedTxSnapshot);
             } else if (node.module.type === "http_request") {
-              const method = String(node.params.method || "GET").toUpperCase();
-              const url = String(node.params.url || "").trim();
-              if (!url) {
+              const resolvedParams = resolveHttpParams(
+                {
+                  method: String(node.params.method || "GET"),
+                  url: String(node.params.url || ""),
+                  body: node.params.body,
+                  headers: (node.params.headers && typeof node.params.headers === "object" && !Array.isArray(node.params.headers))
+                    ? (node.params.headers as Record<string, string>)
+                    : undefined,
+                },
+                executionContext,
+              );
+
+              if (!resolvedParams.url) {
                 throw new Error("Falta la URL del HTTP Request");
               }
 
@@ -484,22 +521,51 @@ const BottomToolbar: React.FC = () => {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                  method,
-                  url,
-                  body: node.params.body,
+                  method: resolvedParams.method,
+                  url: resolvedParams.url,
+                  body: resolvedParams.body,
+                  headers: resolvedParams.headers,
                 }),
               });
 
+              const envelope = (await response.json().catch(() => null)) as
+                | (HttpStepOutput & { error?: string })
+                | { error?: string; detail?: string }
+                | null;
+
               if (!response.ok) {
-                const errorBody = await response.json().catch(() => ({}));
-                throw new Error(
-                  errorBody.detail
-                    ? `HTTP ${response.status}: ${errorBody.detail}`
-                    : `HTTP ${response.status} al llamar ${url}`,
-                );
+                const message =
+                  envelope && typeof envelope === "object" && "error" in envelope && envelope.error
+                    ? String((envelope as any).detail || envelope.error)
+                    : `HTTP ${response.status} al llamar ${resolvedParams.url}`;
+                throw new Error(message);
               }
 
-              desc = `${method} ${url} respondió ${response.status}`;
+              if (!envelope || typeof envelope !== "object" || !("status" in envelope)) {
+                throw new Error("Respuesta inválida del proxy de HTTP Request");
+              }
+
+              const httpOutput = envelope as HttpStepOutput;
+              executionContext.http = httpOutput;
+              executionContext.steps[i] = { type: "http_request", ...httpOutput };
+              executionContext.last = executionContext.steps[i];
+
+              if (!httpOutput.ok) {
+                throw new Error(httpOutput.error || `HTTP ${httpOutput.status} al llamar ${httpOutput.url}`);
+              }
+
+              desc = summarizeHttpOutputForLog(httpOutput);
+            } else if (node.module.type === "ai_decision") {
+              const prompt = resolveTemplates(String(node.params.prompt || ""), executionContext);
+              const output = {
+                type: "ai_decision",
+                ok: true,
+                prompt,
+                note: "Pendiente: conectar con el gateway de IA.",
+              };
+              executionContext.steps[i] = output;
+              executionContext.last = output;
+              desc = `Prompt resuelto: ${String(prompt).slice(0, 160)}`;
             } else if (node.module.type === "send_alert") {
               const txContext: Record<string, unknown> = {};
               if (lastExecutedTx && i === lastExecutedTx.index + 1) {
@@ -508,6 +574,16 @@ const BottomToolbar: React.FC = () => {
                 txContext.explorerUrl = txUrl;
                 txContext.txSignature = lastExecutedTx.signature;
               }
+              const alertVariables = {
+                ...executionContext,
+                ...triggerVariables,
+                ...txContext,
+                trigger: { ...triggerVariables },
+                http: executionContext.http,
+                steps: executionContext.steps,
+                last: executionContext.last,
+                workflow: getScenarioName(),
+              };
               const alertResult = await sendAlert({
                 channel: node.params.channel || "app",
                 title: node.params.title,
@@ -518,12 +594,7 @@ const BottomToolbar: React.FC = () => {
                 phone: node.params.phone,
                 ownerWallet: publicKey?.toBase58(),
                 nodeId: node.params.nodeKey,
-                variables: {
-                  ...triggerVariables,
-                  ...txContext,
-                  trigger: triggerVariables,
-                  workflow: getScenarioName(),
-                },
+                variables: alertVariables,
               });
 
               if (!alertResult.ok) {
@@ -674,6 +745,10 @@ const BottomToolbar: React.FC = () => {
               }
             }
               // desc = `Swapped ${node.params.amount || 1} ${node.params.from || 'SOL'} for ${node.params.to || 'USDC'} via Jupiter`;
+            if (!executionContext.steps[i]) {
+              executionContext.steps[i] = { type: node.module.type, ok: true, description: desc };
+              executionContext.last = executionContext.steps[i];
+            }
             if (stepSignature) {
               notifyTxSuccess(`Paso ${i} completado: ${node.module.name}`, stepSignature, {
                 description: desc,
