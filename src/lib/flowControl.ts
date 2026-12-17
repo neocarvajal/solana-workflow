@@ -2,12 +2,14 @@
  * Linear flow control used by both runners (canvas + cron).
  *
  * This module is deliberately dependency-free: the same source is mirrored in
- * `supabase/functions/_shared/flowControl.ts` so conditions and loops behave
- * identically in the browser and in the scheduled runner.
+ * `supabase/functions/_shared/flowControl.ts` so conditions, repeaters,
+ * iterators and aggregators behave identically in the browser and in cron.
  */
 
 export const MAX_REPEAT_ITERATIONS = 50;
 export const MAX_REPEAT_BLOCK_STEPS = 50;
+export const MAX_ITERATOR_ITEMS = 50;
+export const MAX_ITERATOR_BLOCK_STEPS = 50;
 
 export type ConditionOperator = "==" | "!=" | ">" | "<" | "contains" | "exists" | "truthy";
 export type ConditionOnFail = "stop" | "skip";
@@ -51,16 +53,76 @@ export interface RepeatSetup extends RepeaterConfig {
 export interface LoopState {
   /** 0-based iteration currently running. */
   index: number;
-  /** Total configured iterations. */
+  /** Total configured iterations or items. */
   count: number;
 }
 
-interface RepeatFrame {
+export type IteratorOnInvalidInput = "skip" | "error";
+export type IteratorScopeMode = "aggregator" | "fixed" | "until_end";
+
+export interface IteratorInputResult {
+  valid: boolean;
+  items: unknown[];
+  originalCount: number;
+  count: number;
+  truncated: boolean;
+  onInvalidInput: IteratorOnInvalidInput;
+  warnings: string[];
+  reason: "empty_or_missing" | "not_array" | "empty_array" | null;
+}
+
+export interface IteratorBlockSetup {
+  start: number;
+  end: number;
+  blockLength: number;
+  aggregatorIndex: number | null;
+  scopeMode: IteratorScopeMode;
+  warnings: string[];
+}
+
+export type IteratorEntryStatus =
+  | "entered"
+  | "empty_block"
+  | "skipped_empty"
+  | "skipped_invalid"
+  | "error_invalid";
+
+export interface IteratorEntryResult extends IteratorInputResult {
+  status: IteratorEntryStatus;
+  block: IteratorBlockSetup | null;
+}
+
+export interface AggregatorConfig {
+  outputKey: string;
+  skipEmpty: boolean;
+  warnings: string[];
+}
+
+export interface FlowStepDescriptor {
+  type: string;
+  params?: Record<string, any>;
+}
+
+interface LoopFrame {
+  kind: "repeat" | "iterator";
   start: number;
   end: number;
   iteration: number;
   count: number;
+  items?: unknown[];
+  aggregatorIndex?: number | null;
+  aggregations: Record<number, unknown[]>;
 }
+
+const RESERVED_CONTEXT_KEYS = new Set([
+  "trigger",
+  "http",
+  "steps",
+  "last",
+  "loop",
+  "item",
+  "workflow",
+]);
 
 export function normalizeConditionParams(params: ConditionParams = {}): NormalizedConditionParams {
   const operator = CONDITION_OPERATORS.includes(params.operator as ConditionOperator)
@@ -179,16 +241,178 @@ export function normalizeRepeaterParams(params: Record<string, any> = {}): Repea
   };
 }
 
+export function normalizeIteratorInput(
+  rawValue: unknown,
+  params: Record<string, any> = {},
+): IteratorInputResult {
+  const onInvalidInput: IteratorOnInvalidInput = params.onInvalidInput === "error" ? "error" : "skip";
+  const maxItems = normalizePositiveInteger(params.maxItems, MAX_ITERATOR_ITEMS, MAX_ITERATOR_ITEMS);
+  const warnings: string[] = [];
+  if (maxItems.warning) warnings.push(maxItems.warning);
+
+  let parsedItems: unknown[] | null = null;
+  if (Array.isArray(rawValue)) {
+    parsedItems = rawValue;
+  } else if (typeof rawValue === "string") {
+    const trimmed = rawValue.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) parsedItems = parsed;
+      } catch {
+        parsedItems = null;
+      }
+    }
+  }
+
+  if (!parsedItems) {
+    const isMissing =
+      rawValue === undefined ||
+      rawValue === null ||
+      (typeof rawValue === "string" && rawValue.trim() === "");
+    return {
+      valid: false,
+      items: [],
+      originalCount: 0,
+      count: 0,
+      truncated: false,
+      onInvalidInput,
+      warnings,
+      reason: isMissing ? "empty_or_missing" : "not_array",
+    };
+  }
+
+  const originalCount = parsedItems.length;
+  const truncated = originalCount > maxItems.value;
+  const items = truncated ? parsedItems.slice(0, maxItems.value) : [...parsedItems];
+  if (truncated) {
+    warnings.push(`Lista de ${originalCount} elementos truncada al máximo de seguridad ${maxItems.value}.`);
+  }
+
+  return {
+    valid: true,
+    items,
+    originalCount,
+    count: items.length,
+    truncated,
+    onInvalidInput,
+    warnings,
+    reason: items.length === 0 ? "empty_array" : null,
+  };
+}
+
+function findMatchingAggregatorIndex(
+  steps: FlowStepDescriptor[],
+  start: number,
+  hardEnd: number,
+): number | null {
+  let depth = 0;
+  for (let k = start; k <= hardEnd; k++) {
+    const step = steps[k];
+    if (!step) continue;
+    const isAutoInnerIterator =
+      step.type === "iterator" && !(Number(step.params?.blockSteps) > 0);
+    if (isAutoInnerIterator) {
+      depth += 1;
+    } else if (step.type === "array_aggregator") {
+      if (depth === 0) return k;
+      depth -= 1;
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes the loop body boundaries `[start, end]` for an Iterator step.
+ * When `blockSteps` is 0 or unset, the block runs until its matching
+ * `array_aggregator` (tracking nested iterators) or until `hardEnd`.
+ */
+export function resolveIteratorBlock(
+  steps: FlowStepDescriptor[],
+  currentIndex: number,
+  params: Record<string, any> = {},
+  maxEndIndex?: number,
+): IteratorBlockSetup | null {
+  const start = currentIndex + 1;
+  const hardEnd = maxEndIndex !== undefined
+    ? Math.min(maxEndIndex, steps.length - 1)
+    : steps.length - 1;
+  if (start > hardEnd) return null;
+
+  const rawBlockSteps = params.blockSteps;
+  const hasExplicitBlock =
+    rawBlockSteps !== undefined &&
+    rawBlockSteps !== null &&
+    rawBlockSteps !== "" &&
+    Number(rawBlockSteps) > 0;
+
+  if (hasExplicitBlock) {
+    const block = normalizePositiveInteger(rawBlockSteps, 1, MAX_ITERATOR_BLOCK_STEPS);
+    const end = Math.min(currentIndex + block.value, hardEnd);
+    const aggregatorIndex = findMatchingAggregatorIndex(steps, start, end);
+    return {
+      start,
+      end,
+      blockLength: end - start + 1,
+      aggregatorIndex,
+      scopeMode: "fixed",
+      warnings: block.warning ? [block.warning] : [],
+    };
+  }
+
+  const aggregatorIndex = findMatchingAggregatorIndex(steps, start, hardEnd);
+  if (aggregatorIndex !== null) {
+    return {
+      start,
+      end: aggregatorIndex,
+      blockLength: aggregatorIndex - start + 1,
+      aggregatorIndex,
+      scopeMode: "aggregator",
+      warnings: [],
+    };
+  }
+
+  return {
+    start,
+    end: hardEnd,
+    blockLength: hardEnd - start + 1,
+    aggregatorIndex: null,
+    scopeMode: "until_end",
+    warnings: [],
+  };
+}
+
+export function normalizeAggregatorParams(params: Record<string, any> = {}): AggregatorConfig {
+  const rawKey = typeof params.outputKey === "string" ? params.outputKey.trim() : "";
+  const warnings: string[] = [];
+  let outputKey = rawKey || "aggregated";
+  if (RESERVED_CONTEXT_KEYS.has(outputKey)) {
+    warnings.push(`Nombre "${outputKey}" es reservado; se usó "aggregated".`);
+    outputKey = "aggregated";
+  }
+  return {
+    outputKey,
+    skipEmpty: Boolean(params.skipEmpty),
+    warnings,
+  };
+}
+
+function isEmptyAggregateValue(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value === "");
+}
+
 /**
  * Mutable cursor for a linear sequence of steps. It owns the dynamic index,
- * nested repeat frames and the `loop` context exposed to templates.
+ * nested repeat/iterator frames, `loop`, `item`, and per-loop aggregations.
  */
 export class FlowCursor {
   readonly length: number;
   index = 0;
   stop = false;
   loop: LoopState | null = null;
-  private frames: RepeatFrame[] = [];
+  item: unknown = undefined;
+  hasItem = false;
+  private frames: LoopFrame[] = [];
 
   constructor(length: number) {
     this.length = Number.isFinite(length) ? Math.max(0, Math.floor(length)) : 0;
@@ -198,49 +422,152 @@ export class FlowCursor {
     return this.stop || this.index >= this.length;
   }
 
+  private syncContext(): void {
+    const top = this.frames[this.frames.length - 1];
+    this.loop = top ? { index: top.iteration, count: top.count } : null;
+
+    for (let idx = this.frames.length - 1; idx >= 0; idx--) {
+      const frame = this.frames[idx];
+      if (frame.kind === "iterator" && frame.items) {
+        this.item = frame.items[frame.iteration];
+        this.hasItem = true;
+        return;
+      }
+    }
+    this.item = undefined;
+    this.hasItem = false;
+  }
+
   /** Registers a repeater at the current index; the block starts on the next step. */
   enterRepeat(params: Record<string, any> = {}): RepeatSetup | null {
     const config = normalizeRepeaterParams(params);
     const start = this.index + 1;
     const end = Math.min(this.index + config.blockSteps, this.length - 1);
     if (end < start) return null;
-    const frame: RepeatFrame = { start, end, iteration: 0, count: config.count };
+    const frame: LoopFrame = {
+      kind: "repeat",
+      start,
+      end,
+      iteration: 0,
+      count: config.count,
+      aggregations: {},
+    };
     this.frames.push(frame);
-    this.loop = { index: frame.iteration, count: frame.count };
+    this.syncContext();
     return { ...config, start, end, blockLength: end - start + 1 };
   }
 
-  /** Moves to the next step, replaying repeat blocks when needed. */
+  /** Registers an iterator over an array input at the current index. */
+  enterIterator(
+    steps: FlowStepDescriptor[],
+    rawInput: unknown,
+    params: Record<string, any> = {},
+  ): IteratorEntryResult {
+    const input = normalizeIteratorInput(rawInput, params);
+    const parentFrame = this.frames[this.frames.length - 1];
+    const block = resolveIteratorBlock(
+      steps,
+      this.index,
+      params,
+      parentFrame ? parentFrame.end : undefined,
+    );
+
+    if (!block) {
+      if (!input.valid && input.onInvalidInput === "error") {
+        this.stop = true;
+        return { ...input, status: "error_invalid", block: null };
+      }
+      return { ...input, status: "empty_block", block: null };
+    }
+
+    if (!input.valid) {
+      if (input.onInvalidInput === "error") {
+        this.stop = true;
+        return { ...input, status: "error_invalid", block };
+      }
+      this.index = block.end;
+      return { ...input, status: "skipped_invalid", block };
+    }
+
+    if (input.count === 0) {
+      this.index = block.end;
+      return { ...input, status: "skipped_empty", block };
+    }
+
+    const frame: LoopFrame = {
+      kind: "iterator",
+      start: block.start,
+      end: block.end,
+      iteration: 0,
+      count: input.count,
+      items: input.items,
+      aggregatorIndex: block.aggregatorIndex,
+      aggregations: {},
+    };
+    this.frames.push(frame);
+    this.syncContext();
+    return { ...input, status: "entered", block };
+  }
+
+  /** Records an item in the active loop frame's aggregator buffer. */
+  recordAggregate(
+    stepIndex: number,
+    value: unknown,
+    options?: { skipEmpty?: boolean },
+  ): unknown[] {
+    const frame = this.frames[this.frames.length - 1];
+    const skip = Boolean(options?.skipEmpty) && isEmptyAggregateValue(value);
+    if (!frame) {
+      return skip ? [] : [value];
+    }
+    if (!frame.aggregations[stepIndex]) {
+      frame.aggregations[stepIndex] = [];
+    }
+    if (!skip) {
+      frame.aggregations[stepIndex].push(value);
+    }
+    return [...frame.aggregations[stepIndex]];
+  }
+
+  /** Moves to the next step, replaying loop blocks when needed. */
   advance(): void {
     if (this.stop) return;
-    // Un nested block can finish exactly where its parent ends, so frames may
-    // need to be unwound (and the parent replayed) before returning a step.
+    let justPopped = false;
+    // Un bloque anidado puede terminar antes o exactamente donde acaba su
+    // padre; al desapilar hay que conservar `inner.end + 1` si sigue dentro
+    // del padre, o reintentar/desapilar también al padre si ya llegó a su fin.
     for (;;) {
       const frame = this.frames[this.frames.length - 1];
       if (!frame) {
-        if (this.index < this.length) this.index += 1;
+        if (!justPopped && this.index < this.length) this.index += 1;
+        this.syncContext();
         return;
       }
-      if (this.index < frame.end) {
+      if (justPopped) {
+        if (this.index <= frame.end && this.index < this.length) {
+          this.syncContext();
+          return;
+        }
+      } else if (this.index < frame.end) {
         if (this.index < this.length) this.index += 1;
+        this.syncContext();
         return;
       }
       if (frame.iteration + 1 < frame.count) {
         frame.iteration += 1;
         this.index = frame.start;
-        this.loop = { index: frame.iteration, count: frame.count };
+        this.syncContext();
         return;
       }
       this.frames.pop();
       this.index = frame.end + 1;
-      const parent = this.frames[this.frames.length - 1];
-      this.loop = parent ? { index: parent.iteration, count: parent.count } : null;
+      justPopped = true;
     }
   }
 
   /**
    * Applies a failed condition. `stop` ends the whole run; `skip` jumps to the
-   * end of the enclosing repeat block (next iteration continues) or ends the
+   * end of the enclosing loop block (next iteration continues) or ends the
    * run when there is no block.
    */
   onConditionFail(mode: ConditionOnFail): void {

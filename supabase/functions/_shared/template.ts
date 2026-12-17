@@ -10,6 +10,7 @@ export function getByPath(source: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((current, key) => {
     if (current === null || current === undefined) return undefined;
     if (Array.isArray(current)) {
+      if (key === "length") return current.length;
       const index = Number(key);
       return Number.isInteger(index) ? current[index] : undefined;
     }
@@ -31,6 +32,10 @@ function stringifyTemplateValue(value: unknown): string {
   }
 }
 
+/**
+ * Resolves `{{path.to.value}}` placeholders inside a string using `context`.
+ * Missing/empty values resolve to an empty string (consistent with alerts).
+ */
 export function resolveTemplateString(template: string, context: TemplateContext): string {
   const source = asRecord(context);
   return String(template).replace(/\{\{\s*([\w.[\]]+)\s*\}\}/g, (_token, path: string) => {
@@ -43,6 +48,12 @@ export function resolveTemplateString(template: string, context: TemplateContext
 
 const EXACT_TEMPLATE_RE = /^\s*\{\{\s*([\w.[\]]+)\s*\}\}\s*$/;
 
+/**
+ * Deep-resolves templates in strings contained by objects/arrays/primitives.
+ * Non-string primitives are returned as-is.
+ * When a string is exactly one `{{path}}` placeholder, the raw typed value is
+ * preserved (number/boolean/object/null) instead of being stringified.
+ */
 export function resolveTemplates<T>(value: T, context: TemplateContext): T {
   if (typeof value === "string") {
     const exact = value.match(EXACT_TEMPLATE_RE);

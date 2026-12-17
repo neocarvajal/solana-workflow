@@ -198,6 +198,7 @@ function getPath(source: Record<string, unknown>, path: string): unknown {
   return path.split(".").reduce<unknown>((current, key) => {
     if (current === null || current === undefined) return undefined;
     if (Array.isArray(current)) {
+      if (key === "length") return current.length;
       const index = Number(key);
       return Number.isInteger(index) ? current[index] : undefined;
     }
@@ -251,6 +252,9 @@ function formatAlertValue(key: string, value: unknown, variables: Record<string,
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("es");
   }
 
+  if (typeof value === "object" && value !== null) {
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
   return String(value);
 }
 
@@ -269,15 +273,16 @@ export function resolveAlertMessage(
     timestamp: source.timestamp ?? new Date().toISOString(),
   };
 
-  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_token, path: string) => {
-    const value = getPath(flat, path);
+  let resolved = input.replace(/\{\{\s*([\w.[\]]+)\s*\}\}/g, (_token, path: string) => {
+    const normalizedPath = path.replace(/\[(\d+)\]/g, ".$1");
+    const value = getPath(flat, normalizedPath);
     if (value === undefined || value === null || value === "") return "";
-    return formatAlertValue(path, value, flat);
+    return formatAlertValue(normalizedPath, value, flat);
   });
 
   // Limpia placeholders no resueltos y espacios sobrantes.
   resolved = resolved
-    .replace(/\{\{\s*[\w.]+\s*\}\}/g, "")
+    .replace(/\{\{\s*[\w.[\]]+\s*\}\}/g, "")
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/[ \t]{2,}/g, " ")

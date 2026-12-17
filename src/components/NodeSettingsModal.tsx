@@ -336,6 +336,48 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     },
   ],
 
+  iterator: [
+    {
+      key: "source", label: "Array de entrada", type: "text",
+      placeholder: "{{http.json.items}}",
+      description: "Usa {{...}} para leer una lista del contexto (ej. {{http.json.items}} o {{steps.1.json.data}}).",
+    },
+    {
+      key: "blockSteps", label: "Pasos en el bloque (0 = automático)", type: "number", placeholder: "0",
+      description: "0 detecta el alcance hasta el Array Aggregator correspondiente (o hasta el final). Un número > 0 fija cuántos pasos siguientes se iteran (máx. 50).",
+    },
+    {
+      key: "maxItems", label: "Máximo de elementos", type: "number", placeholder: "50",
+      description: "Tope de elementos a procesar por ejecución. Máximo de seguridad: 50.",
+    },
+    {
+      key: "onInvalidInput", label: "Si la entrada no es un array", type: "select",
+      options: [
+        { value: "skip", label: "Omitir bloque y continuar" },
+        { value: "error", label: "Detener con error" },
+      ],
+      description: "Un array vacío ([]) omite el bloque sin producir error.",
+    },
+  ],
+
+  array_aggregator: [
+    {
+      key: "value", label: "Valor a acumular", type: "textarea",
+      placeholder: "{{last}}",
+      description: "Plantilla o JSON agregado en cada iteración (ej. {{last}}, {{http.json}}, {{item.id}} o {\"id\": \"{{item.id}}\"}).",
+      json: true,
+    },
+    {
+      key: "outputKey", label: "Nombre en el contexto", type: "text",
+      placeholder: "aggregated",
+      description: "Publica el array resultante en {{aggregated}} (o el nombre configurado) y en {{steps.n.items}}.",
+    },
+    {
+      key: "skipEmpty", label: "Omitir valores vacíos", type: "toggle",
+      description: "Si está activo, no agrega null, undefined ni cadenas vacías.",
+    },
+  ],
+
   ai_decision: [
     { key: "prompt", label: "AI Prompt", type: "textarea", placeholder: "Analyze the data and decide next action.", description: "Instruction for the AI agent" },
   ],
@@ -949,14 +991,16 @@ const NodeSettingsModal: React.FC<{
             </p>
           )}
 
-          {(node.module.type === "condition" || node.module.type === "repeater") && (
+          {(node.module.type === "condition" || node.module.type === "repeater" || node.module.type === "iterator" || node.module.type === "array_aggregator") && (
             <section className="mt-3 rounded-lg border border-border/40 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
               <p className="font-medium text-foreground">Variables de control de flujo</p>
               <p className="mt-1">
-                Los pasos del bloque pueden usar {"{{loop.index}}"} (iteración actual, desde 0) y {"{{loop.count}}"} (total de iteraciones).
+                Dentro de Repeater/Iterator están disponibles {"{{loop.index}}"} (desde 0) y {"{{loop.count}}"} (total). En Iterator además tienes {"{{item}}"} y {"{{item.campo}}"}.
               </p>
               <p className="mt-1">
-                Cada If guarda su resultado en {"{{steps.n.conditionMet}}"}; con “saltar” el flujo continúa después del bloque y, si hay un Repeater, pasa a la siguiente iteración.
+                Cada If guarda {"{{steps.n.conditionMet}}"}; con “saltar” pasa a la siguiente iteración. Array Aggregator publica el resultado en {"{{"}
+                {node.module.type === "array_aggregator" ? (String(params.outputKey || "").trim() || "aggregated") : "aggregated"}
+                {"}}"} y {"{{steps.n.items}}"}.
               </p>
             </section>
           )}

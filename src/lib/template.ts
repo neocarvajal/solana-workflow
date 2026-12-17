@@ -10,6 +10,7 @@ export function getByPath(source: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((current, key) => {
     if (current === null || current === undefined) return undefined;
     if (Array.isArray(current)) {
+      if (key === "length") return current.length;
       const index = Number(key);
       return Number.isInteger(index) ? current[index] : undefined;
     }

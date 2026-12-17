@@ -52,7 +52,12 @@ import { sendAlert } from "@/lib/alerts";
 import { useRouter } from 'next/router';
 import { resolveHttpParams, summarizeHttpOutputForLog, type HttpStepOutput } from "@/lib/httpStep";
 import { resolveTemplates, type TemplateContext } from "@/lib/template";
-import { evaluateCondition, FlowCursor, type LoopState } from "@/lib/flowControl";
+import {
+  evaluateCondition,
+  FlowCursor,
+  normalizeAggregatorParams,
+  type LoopState,
+} from "@/lib/flowControl";
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
@@ -377,13 +382,19 @@ const BottomToolbar: React.FC = () => {
 
     try {
       setLastTxData(null);
-      // El índice es dinámico: los Repeaters retroceden y los If pueden
+      const stepDescriptors = nodes.map((n) => ({ type: n.module.type, params: n.params }));
+      // El índice es dinámico: Repeaters/Iterators retroceden y los If pueden
       // detener o saltar al final del bloque actual.
       const cursor = new FlowCursor(nodes.length);
       while (!cursor.done) {
         const i = cursor.index;
         const previousStepOutput = executionContext.steps[i];
         executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
+        if (cursor.hasItem) {
+          executionContext.item = cursor.item;
+        } else {
+          delete executionContext.item;
+        }
         const node = nodes[i] as FlowNode;
         activeNodeId = node.id;
         setRunningNodeId(node.id);
@@ -436,6 +447,104 @@ const BottomToolbar: React.FC = () => {
               executionContext.last = executionContext.steps[i];
               desc = `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).${setup.warnings.length ? ` ${setup.warnings.join(" ")}` : ""}`;
               toast.info(desc);
+            } else if (node.module.type === "iterator") {
+              const resolvedSource = resolveTemplates(node.params.source ?? "", executionContext);
+              const entry = cursor.enterIterator(stepDescriptors, resolvedSource, node.params);
+              const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
+
+              if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
+                const aggIdx = entry.block.aggregatorIndex;
+                const aggConfig = normalizeAggregatorParams(stepDescriptors[aggIdx]?.params || {});
+                executionContext[aggConfig.outputKey] = [];
+                executionContext.steps[aggIdx] = {
+                  type: "array_aggregator",
+                  ok: true,
+                  stepIndex: aggIdx,
+                  outputKey: aggConfig.outputKey,
+                  items: [],
+                  count: 0,
+                  skipped: entry.status === "skipped_empty" || entry.status === "skipped_invalid",
+                  reason: entry.reason,
+                };
+              }
+
+              if (entry.status === "empty_block") {
+                throw new Error("El Iterator necesita al menos un paso después para iterar.");
+              }
+              if (entry.status === "error_invalid") {
+                const msg = entry.reason === "empty_or_missing"
+                  ? "El input del Iterator está vacío o no existe."
+                  : "El input del Iterator no es un array válido.";
+                throw new Error(msg);
+              }
+
+              if (entry.status === "skipped_empty" || entry.status === "skipped_invalid") {
+                const stepOutput = {
+                  type: "iterator",
+                  ok: true,
+                  stepIndex: i,
+                  valid: entry.valid,
+                  count: 0,
+                  originalCount: entry.originalCount,
+                  truncated: false,
+                  skipped: true,
+                  reason: entry.reason,
+                  start: entry.block?.start ?? null,
+                  end: entry.block?.end ?? null,
+                  scopeMode: entry.block?.scopeMode ?? null,
+                  warnings: allWarnings,
+                };
+                executionContext.steps[i] = stepOutput;
+                executionContext.last = stepOutput;
+                desc = entry.status === "skipped_empty"
+                  ? "Array vacío: se omite el bloque del Iterator."
+                  : "La entrada no es un array: se omite el bloque del Iterator.";
+                toast.info(desc);
+              } else {
+                const loop = { index: 0, count: entry.count };
+                const stepOutput = {
+                  type: "iterator",
+                  ok: true,
+                  stepIndex: i,
+                  valid: true,
+                  count: entry.count,
+                  originalCount: entry.originalCount,
+                  truncated: entry.truncated,
+                  start: entry.block!.start,
+                  end: entry.block!.end,
+                  blockSteps: entry.block!.blockLength,
+                  scopeMode: entry.block!.scopeMode,
+                  aggregatorIndex: entry.block!.aggregatorIndex,
+                  loop,
+                  warnings: allWarnings,
+                };
+                executionContext.steps[i] = stepOutput;
+                executionContext.last = stepOutput;
+                desc = `Iterando ${entry.count} elemento(s) en ${entry.block!.blockLength} paso(s).${allWarnings.length ? ` ${allWarnings.join(" ")}` : ""}`;
+                toast.info(desc);
+              }
+            } else if (node.module.type === "array_aggregator") {
+              const aggConfig = normalizeAggregatorParams(node.params);
+              const rawValue = node.params.value !== undefined && node.params.value !== ""
+                ? node.params.value
+                : "{{last}}";
+              const resolvedValue = resolveTemplates(rawValue, executionContext);
+              const items = cursor.recordAggregate(i, resolvedValue, { skipEmpty: aggConfig.skipEmpty });
+              executionContext[aggConfig.outputKey] = items;
+              const stepOutput = {
+                type: "array_aggregator",
+                ok: true,
+                stepIndex: i,
+                outputKey: aggConfig.outputKey,
+                items,
+                count: items.length,
+                lastItem: items.length > 0 ? items[items.length - 1] : null,
+                loop: executionContext.loop ? { ...executionContext.loop } : null,
+                warnings: aggConfig.warnings,
+              };
+              executionContext.steps[i] = stepOutput;
+              executionContext.last = stepOutput;
+              desc = `Acumulados ${items.length} elemento(s) en {{${aggConfig.outputKey}}}.${aggConfig.warnings.length ? ` ${aggConfig.warnings.join(" ")}` : ""}`;
             } else if (node.module.type === "condition") {
               const raw = {
                 left: node.params.left,

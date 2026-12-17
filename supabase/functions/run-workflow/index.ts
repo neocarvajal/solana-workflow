@@ -3,7 +3,12 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { deliverAlert, resolveAlertMessage } from "../_shared/alerts.ts";
 import { executeHttpStep, summarizeHttpOutputForLog } from "../_shared/http.ts";
 import { resolveTemplates } from "../_shared/template.ts";
-import { evaluateCondition, FlowCursor, type LoopState } from "../_shared/flowControl.ts";
+import {
+  evaluateCondition,
+  FlowCursor,
+  normalizeAggregatorParams,
+  type LoopState,
+} from "../_shared/flowControl.ts";
 import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
@@ -235,13 +240,18 @@ Deno.serve(async (req) => {
     } else {
       executionContext.steps[0] = { type: t.type, kind: "trigger", ok: true, data: { ...(triggerData || {}) } };
       executionContext.last = executionContext.steps[0];
-      // El índice es dinámico: Repeaters vuelven al inicio del bloque y los If
+      // El índice es dinámico: Repeaters/Iterators vuelven al inicio del bloque y los If
       // detienen el flujo o saltan al final del bloque vigente.
       const cursor = new FlowCursor(workflow.steps.length);
       while (!cursor.done && !stopProcessing) {
         const stepIndex = cursor.index;
         const step = workflow.steps[stepIndex];
         executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
+        if (cursor.hasItem) {
+          executionContext.item = cursor.item;
+        } else {
+          delete executionContext.item;
+        }
         try {
           if (step.type === "repeater") {
             const setup = cursor.enterRepeat(step.params);
@@ -268,6 +278,141 @@ Deno.serve(async (req) => {
                 note: `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).`,
               });
             }
+          } else if (step.type === "iterator") {
+            const resolvedSource = resolveTemplates(step.params?.source ?? "", executionContext);
+            const entry = cursor.enterIterator(workflow.steps, resolvedSource, step.params);
+            const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
+
+            if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
+              const aggIdx = entry.block.aggregatorIndex;
+              const aggConfig = normalizeAggregatorParams(workflow.steps[aggIdx]?.params || {});
+              executionContext[aggConfig.outputKey] = [];
+              executionContext.steps[aggIdx] = {
+                type: "array_aggregator",
+                ok: true,
+                stepIndex: aggIdx,
+                outputKey: aggConfig.outputKey,
+                items: [],
+                count: 0,
+                skipped: entry.status === "skipped_empty" || entry.status === "skipped_invalid",
+                reason: entry.reason,
+              };
+            }
+
+            if (entry.status === "empty_block") {
+              logs.push({
+                step: "iterator", stepIndex, skipped: true, reason: "empty_block",
+                note: "El Iterator necesita al menos un paso después para iterar.",
+              });
+              blockStep(stepIndex);
+            } else if (entry.status === "error_invalid") {
+              const note = entry.reason === "empty_or_missing"
+                ? "El input del Iterator está vacío o no existe."
+                : "El input del Iterator no es un array válido.";
+              logs.push({
+                step: "iterator", stepIndex, ok: false, reason: entry.reason, error: note,
+                warnings: allWarnings,
+              });
+              blockStep(stepIndex);
+            } else if (entry.status === "skipped_empty" || entry.status === "skipped_invalid") {
+              const stepOutput = {
+                type: "iterator",
+                stepIndex,
+                ok: true,
+                valid: entry.valid,
+                count: 0,
+                originalCount: entry.originalCount,
+                truncated: false,
+                skipped: true,
+                reason: entry.reason,
+                start: entry.block?.start ?? null,
+                end: entry.block?.end ?? null,
+                scopeMode: entry.block?.scopeMode ?? null,
+                warnings: allWarnings,
+              };
+              executionContext.steps[stepIndex] = stepOutput;
+              executionContext.last = stepOutput;
+              logs.push({
+                step: "iterator",
+                stepIndex,
+                ok: true,
+                skipped: true,
+                reason: entry.reason,
+                count: 0,
+                warnings: allWarnings,
+                note: entry.status === "skipped_empty"
+                  ? "Array vacío: se omite el bloque del Iterator."
+                  : "La entrada no es un array: se omite el bloque del Iterator.",
+              });
+            } else {
+              const loop = { index: 0, count: entry.count };
+              const stepOutput = {
+                type: "iterator",
+                stepIndex,
+                ok: true,
+                valid: true,
+                count: entry.count,
+                originalCount: entry.originalCount,
+                truncated: entry.truncated,
+                start: entry.block!.start,
+                end: entry.block!.end,
+                blockSteps: entry.block!.blockLength,
+                scopeMode: entry.block!.scopeMode,
+                aggregatorIndex: entry.block!.aggregatorIndex,
+                loop,
+                warnings: allWarnings,
+              };
+              executionContext.steps[stepIndex] = stepOutput;
+              executionContext.last = stepOutput;
+              logs.push({
+                step: "iterator",
+                stepIndex,
+                ok: true,
+                count: entry.count,
+                originalCount: entry.originalCount,
+                truncated: entry.truncated,
+                start: entry.block!.start,
+                end: entry.block!.end,
+                blockSteps: entry.block!.blockLength,
+                scopeMode: entry.block!.scopeMode,
+                aggregatorIndex: entry.block!.aggregatorIndex,
+                loop,
+                warnings: allWarnings,
+                note: `Iterando ${entry.count} elemento(s) en ${entry.block!.blockLength} paso(s).`,
+              });
+            }
+          } else if (step.type === "array_aggregator") {
+            const aggConfig = normalizeAggregatorParams(step.params);
+            const rawValue = step.params?.value !== undefined && step.params?.value !== ""
+              ? step.params.value
+              : "{{last}}";
+            const resolvedValue = resolveTemplates(rawValue, executionContext);
+            const items = cursor.recordAggregate(stepIndex, resolvedValue, { skipEmpty: aggConfig.skipEmpty });
+            executionContext[aggConfig.outputKey] = items;
+            const stepOutput = {
+              type: "array_aggregator",
+              stepIndex,
+              ok: true,
+              outputKey: aggConfig.outputKey,
+              items,
+              count: items.length,
+              lastItem: items.length > 0 ? items[items.length - 1] : null,
+              loop: executionContext.loop ? { ...executionContext.loop } : null,
+              warnings: aggConfig.warnings,
+            };
+            executionContext.steps[stepIndex] = stepOutput;
+            executionContext.last = stepOutput;
+            logs.push({
+              step: "array_aggregator",
+              stepIndex,
+              ok: true,
+              outputKey: aggConfig.outputKey,
+              count: items.length,
+              items: items.slice(0, 20),
+              loop: stepOutput.loop,
+              warnings: aggConfig.warnings,
+              note: `Acumulados ${items.length} elemento(s) en {{${aggConfig.outputKey}}}.`,
+            });
           } else if (step.type === "condition") {
             const raw = {
               left: step.params.left,

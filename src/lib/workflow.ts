@@ -1,6 +1,6 @@
 import {
-  Activity, Bell, Braces, Clock, Droplets, Gift, GitBranch, Globe, LineChart,
-  Repeat2, Send, Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
+  Activity, Bell, Braces, Clock, Combine, Droplets, Gift, GitBranch, Globe, LineChart,
+  ListOrdered, Repeat2, Send, Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
 } from "lucide-react";
 
 import {
@@ -20,7 +20,7 @@ export type StepType =
   | "send_transaction" | "send_alert" | "http_request"
   | "ai_decision" | "dexscreener_lookup" | "swap"
   | "raydium_lookup" | "clmm_position" | "harvest_rewards"
-  | "condition" | "repeater";
+  | "condition" | "repeater" | "iterator" | "array_aggregator";
 
 export interface Workflow {
   name: string;
@@ -113,6 +113,14 @@ export const STEP_MODULES: ModuleDef[] = [
   {
     type: "repeater", kind: "step", name: "Repeater", description: "Repite los siguientes pasos N veces", color: "#6366F1", icon: Repeat2,
     defaultParams: { count: 3, blockSteps: 1 }
+  },
+  {
+    type: "iterator", kind: "step", name: "Iterator", description: "Recorre un array del contexto elemento por elemento", color: "#8B5CF6", icon: ListOrdered,
+    defaultParams: { source: "{{http.json.items}}", blockSteps: 0, maxItems: 50, onInvalidInput: "skip" }
+  },
+  {
+    type: "array_aggregator", kind: "step", name: "Array Aggregator", description: "Acumula las salidas de cada iteración en un array", color: "#EC4899", icon: Combine,
+    defaultParams: { value: "{{last}}", outputKey: "aggregated", skipEmpty: false }
   },
   {
     type: "ai_decision", kind: "step", name: "AI Agent", description: "Razonamiento del AI Agent con LLM", color: "#10A37F", icon: Sparkles,
