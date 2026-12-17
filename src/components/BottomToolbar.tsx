@@ -470,6 +470,25 @@ const BottomToolbar: React.FC = () => {
               lastExecutedTx = { index: i, signature };
               simulatedTxSnapshot = { signature, actionType: "send_transaction" };
               setLastTxData(simulatedTxSnapshot);
+            } else if (node.module.type === "http_request") {
+              const method = String(node.params.method || "GET").toUpperCase();
+              const url = String(node.params.url || "").trim();
+              if (!url) {
+                throw new Error("Falta la URL del HTTP Request");
+              }
+
+              const hasBody = node.params.body && Object.keys(node.params.body).length > 0;
+              const response = await fetch(url, {
+                method,
+                headers: hasBody ? { "Content-Type": "application/json" } : undefined,
+                body: hasBody ? JSON.stringify(node.params.body) : undefined,
+              });
+
+              if (!response.ok) {
+                throw new Error(`HTTP ${response.status} al llamar ${url}`);
+              }
+
+              desc = `${method} ${url} respondió ${response.status}`;
             } else if (node.module.type === "send_alert") {
               const txContext: Record<string, unknown> = {};
               if (lastExecutedTx && i === lastExecutedTx.index + 1) {
