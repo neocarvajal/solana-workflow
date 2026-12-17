@@ -32,6 +32,10 @@ import {
   type ScheduleFrequency,
 } from "@/lib/schedule";
 
+const SELECTABLE_EXECUTION_MODE_OPTIONS = EXECUTION_MODE_OPTIONS.filter(
+  (option) => option.value !== "manual" && option.value !== "subscription",
+);
+
 const WEEKDAY_OPTIONS = [
   { day: 1, label: "L" },
   { day: 2, label: "M" },
@@ -78,8 +82,9 @@ const ExecutionSettingsModal: React.FC<ExecutionSettingsModalProps> = ({
 
   const oneOffRange = parseOneOffSchedule(frequency);
   const selectedMode =
+    SELECTABLE_EXECUTION_MODE_OPTIONS.find((option) => option.value === mode) ||
     EXECUTION_MODE_OPTIONS.find((option) => option.value === mode) ||
-    EXECUTION_MODE_OPTIONS[1];
+    SELECTABLE_EXECUTION_MODE_OPTIONS[0];
 
   const updateOneOffDate = (field: "start" | "end", value: string) => {
     const ms = new Date(value).getTime();
@@ -240,7 +245,7 @@ const ExecutionSettingsModal: React.FC<ExecutionSettingsModalProps> = ({
               onChange={(event) => setExecutionMode(event.target.value)}
               className={fieldClass}
             >
-              {EXECUTION_MODE_OPTIONS.map((option) => (
+              {SELECTABLE_EXECUTION_MODE_OPTIONS.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>
