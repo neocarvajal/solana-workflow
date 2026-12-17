@@ -761,10 +761,21 @@ const BottomToolbar: React.FC = () => {
   const performPublish = async (mode: "publish" | "update" = "publish") => {
     // Rebuild from the canvas so the IPFS JSON always matches what the user
     // sees, including the latest node parameters and positions.
-    const currentWorkflow = nodesToWorkflow(getScenarioName(), getFlowNodes());
+    const flowNodes = getFlowNodes();
+    const currentWorkflow = nodesToWorkflow(getScenarioName(), flowNodes);
     const wf = currentWorkflow || getWorkflow();
     if (!wf) {
-      toast.error("Crea o genera un workflow primero");
+      if (flowNodes.length === 0) {
+        toast.error("Crea o genera un workflow primero");
+      } else if (flowNodes[0]?.module.kind !== "trigger") {
+        toast.error("El primer nodo debe ser un trigger", {
+          description: "Añade un trigger (por ejemplo Schedule o Price Monitor) al inicio del workflow.",
+        });
+      } else {
+        toast.error("No se pudo construir el workflow", {
+          description: "Revisa que el workflow tenga un trigger y al menos un paso válido.",
+        });
+      }
       return;
     }
 
