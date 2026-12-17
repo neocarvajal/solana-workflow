@@ -63,3 +63,9 @@ anchor/
 target/
 .anchor/
 test-ledger/
+
+# Local/private docs (do not publish)
+TODO-WORKFLOW.md
+AGENTS.md
+BOUNTY.md
+PROPUESTA.md
