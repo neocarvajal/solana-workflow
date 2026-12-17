@@ -91,7 +91,12 @@ function asRecord(value: unknown): Record<string, unknown> {
 
 function getPath(source: Record<string, unknown>, path: string): unknown {
   return path.split(".").reduce<unknown>((current, key) => {
-    if (current === null || current === undefined || typeof current !== "object") return undefined;
+    if (current === null || current === undefined) return undefined;
+    if (Array.isArray(current)) {
+      const index = Number(key);
+      return Number.isInteger(index) ? current[index] : undefined;
+    }
+    if (typeof current !== "object") return undefined;
     return (current as Record<string, unknown>)[key];
   }, source);
 }

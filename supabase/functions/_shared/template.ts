@@ -41,8 +41,16 @@ export function resolveTemplateString(template: string, context: TemplateContext
   });
 }
 
+const EXACT_TEMPLATE_RE = /^\s*\{\{\s*([\w.[\]]+)\s*\}\}\s*$/;
+
 export function resolveTemplates<T>(value: T, context: TemplateContext): T {
   if (typeof value === "string") {
+    const exact = value.match(EXACT_TEMPLATE_RE);
+    if (exact) {
+      const normalizedPath = exact[1].replace(/\[(\d+)\]/g, ".$1");
+      const resolved = getByPath(asRecord(context), normalizedPath);
+      return (resolved === undefined ? "" : resolved) as unknown as T;
+    }
     return resolveTemplateString(value, context) as unknown as T;
   }
   if (Array.isArray(value)) {
