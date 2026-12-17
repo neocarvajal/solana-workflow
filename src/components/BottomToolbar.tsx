@@ -52,6 +52,7 @@ import { sendAlert } from "@/lib/alerts";
 import { useRouter } from 'next/router';
 import { resolveHttpParams, summarizeHttpOutputForLog, type HttpStepOutput } from "@/lib/httpStep";
 import { resolveTemplates, type TemplateContext } from "@/lib/template";
+import { evaluateCondition, FlowCursor, type LoopState } from "@/lib/flowControl";
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
@@ -358,11 +359,13 @@ const BottomToolbar: React.FC = () => {
       http: HttpStepOutput | null;
       steps: Array<Record<string, unknown> | null>;
       last: Record<string, unknown> | null;
+      loop: LoopState | null;
     } = {
       trigger: {},
       http: null,
       steps: [],
       last: null,
+      loop: null,
     };
     const syncExecutionContext = () => {
       // Keep flat trigger fields for backward compat ({{price}}, {{asset}}, etc.)
@@ -374,7 +377,13 @@ const BottomToolbar: React.FC = () => {
 
     try {
       setLastTxData(null);
-      for (let i = 0; i < nodes.length; i++) {
+      // El índice es dinámico: los Repeaters retroceden y los If pueden
+      // detener o saltar al final del bloque actual.
+      const cursor = new FlowCursor(nodes.length);
+      while (!cursor.done) {
+        const i = cursor.index;
+        const previousStepOutput = executionContext.steps[i];
+        executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
         const node = nodes[i] as FlowNode;
         activeNodeId = node.id;
         setRunningNodeId(node.id);
@@ -413,7 +422,57 @@ const BottomToolbar: React.FC = () => {
           let stepSignature: string | null = null;
 
           try {
-            if (node.module.type === "send_transaction") {
+            if (node.module.type === "repeater") {
+              const setup = cursor.enterRepeat(node.params);
+              if (!setup) {
+                throw new Error("El Repeater necesita al menos un paso después para repetir.");
+              }
+              const loop = { index: 0, count: setup.count };
+              executionContext.steps[i] = {
+                type: "repeater", ok: true, stepIndex: i,
+                count: setup.count, blockSteps: setup.blockLength,
+                start: setup.start, end: setup.end, loop,
+              };
+              executionContext.last = executionContext.steps[i];
+              desc = `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).${setup.warnings.length ? ` ${setup.warnings.join(" ")}` : ""}`;
+              toast.info(desc);
+            } else if (node.module.type === "condition") {
+              const raw = {
+                left: node.params.left,
+                right: node.params.right,
+                operator: node.params.operator,
+                onFail: node.params.onFail,
+              };
+              const resolved = resolveTemplates(
+                { left: raw.left, right: raw.right },
+                executionContext,
+              );
+              const evaluation = evaluateCondition({
+                ...raw,
+                left: resolved.left,
+                right: resolved.right,
+              });
+              const output = {
+                type: "condition", ok: true, stepIndex: i,
+                conditionMet: evaluation.conditionMet,
+                operator: evaluation.operator,
+                onFail: evaluation.onFail,
+                left: evaluation.left,
+                right: evaluation.right,
+                reason: evaluation.reason,
+                loop: executionContext.loop ? { ...executionContext.loop } : null,
+              };
+              executionContext.steps[i] = output;
+              executionContext.last = output;
+              desc = `Condición ${evaluation.conditionMet ? "cumplida" : "no cumplida"}: ${evaluation.reason}`;
+              if (!evaluation.conditionMet) {
+                cursor.onConditionFail(evaluation.onFail);
+                if (cursor.stop) {
+                  throw new Error(`Condición no cumplida (${evaluation.reason}). No hay más pasos que ejecutar.`);
+                }
+                desc = `Condición no cumplida: se omiten los pasos restantes del bloque (${evaluation.reason}).`;
+              }
+            } else if (node.module.type === "send_transaction") {
               // Extract parameters with defaults
               const toParam = node.params?.to ?? "";
               const amountParam = node.params?.amount;
@@ -745,8 +804,11 @@ const BottomToolbar: React.FC = () => {
               }
             }
               // desc = `Swapped ${node.params.amount || 1} ${node.params.from || 'SOL'} for ${node.params.to || 'USDC'} via Jupiter`;
-            if (!executionContext.steps[i]) {
-              executionContext.steps[i] = { type: node.module.type, ok: true, description: desc };
+            if (executionContext.steps[i] === previousStepOutput) {
+              executionContext.steps[i] = {
+                type: node.module.type, ok: true, description: desc,
+                loop: executionContext.loop ? { ...executionContext.loop } : null,
+              };
               executionContext.last = executionContext.steps[i];
             }
             if (stepSignature) {
@@ -775,7 +837,8 @@ const BottomToolbar: React.FC = () => {
           }
         }
 
-        if (i < nodes.length - 1) {
+        cursor.advance();
+        if (!cursor.done) {
           setRunningNodeId(null);
           setAnimatingLineIndex(i);
           await new Promise((r) => setTimeout(r, 1200));

@@ -3,6 +3,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 import { deliverAlert, resolveAlertMessage } from "../_shared/alerts.ts";
 import { executeHttpStep, summarizeHttpOutputForLog } from "../_shared/http.ts";
 import { resolveTemplates } from "../_shared/template.ts";
+import { evaluateCondition, FlowCursor, type LoopState } from "../_shared/flowControl.ts";
 import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
@@ -225,6 +226,7 @@ Deno.serve(async (req) => {
       http: null,
       steps: [] as Array<Record<string, unknown> | null>,
       last: null as Record<string, unknown> | null,
+      loop: null as LoopState | null,
       workflow: workflow.name,
     };
 
@@ -233,10 +235,84 @@ Deno.serve(async (req) => {
     } else {
       executionContext.steps[0] = { type: t.type, kind: "trigger", ok: true, data: { ...(triggerData || {}) } };
       executionContext.last = executionContext.steps[0];
-      for (const [stepIndex, step] of workflow.steps.entries()) {
-        if (stopProcessing) break;
+      // El índice es dinámico: Repeaters vuelven al inicio del bloque y los If
+      // detienen el flujo o saltan al final del bloque vigente.
+      const cursor = new FlowCursor(workflow.steps.length);
+      while (!cursor.done && !stopProcessing) {
+        const stepIndex = cursor.index;
+        const step = workflow.steps[stepIndex];
+        executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
         try {
-          if (step.type === "send_transaction") {
+          if (step.type === "repeater") {
+            const setup = cursor.enterRepeat(step.params);
+            if (!setup) {
+              logs.push({
+                step: "repeater", stepIndex, skipped: true, reason: "empty_block",
+                note: "El Repeater necesita al menos un paso después para repetir.",
+              });
+              blockStep(stepIndex);
+            } else {
+              const loop = { index: 0, count: setup.count };
+              const stepOutput = {
+                type: "repeater", stepIndex, ok: true,
+                count: setup.count, blockSteps: setup.blockLength,
+                start: setup.start, end: setup.end, loop,
+              };
+              executionContext.steps[stepIndex] = stepOutput;
+              executionContext.last = stepOutput;
+              logs.push({
+                step: "repeater", stepIndex, ok: true,
+                count: setup.count, blockSteps: setup.blockLength,
+                start: setup.start, end: setup.end, loop,
+                warnings: setup.warnings,
+                note: `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).`,
+              });
+            }
+          } else if (step.type === "condition") {
+            const raw = {
+              left: step.params.left,
+              right: step.params.right,
+              operator: step.params.operator,
+              onFail: step.params.onFail,
+            };
+            const resolved = resolveTemplates(
+              { left: raw.left, right: raw.right },
+              executionContext,
+            );
+            const evaluation = evaluateCondition({ ...raw, left: resolved.left, right: resolved.right });
+            const stepOutput = {
+              type: "condition", stepIndex, ok: true,
+              conditionMet: evaluation.conditionMet,
+              operator: evaluation.operator,
+              onFail: evaluation.onFail,
+              left: evaluation.left,
+              right: evaluation.right,
+              reason: evaluation.reason,
+              loop: executionContext.loop ? { ...executionContext.loop } : null,
+            };
+            executionContext.steps[stepIndex] = stepOutput;
+            executionContext.last = stepOutput;
+            logs.push({
+              step: "condition", stepIndex,
+              conditionMet: evaluation.conditionMet,
+              operator: evaluation.operator,
+              left: evaluation.left,
+              right: evaluation.right,
+              reason: evaluation.reason,
+              onFail: evaluation.onFail,
+              loop: stepOutput.loop,
+            });
+            if (!evaluation.conditionMet) {
+              cursor.onConditionFail(evaluation.onFail);
+              logs.push({
+                step: "condition", stepIndex, skipped: true,
+                reason: evaluation.onFail === "stop" ? "condition_not_met_stop" : "condition_not_met_skip",
+                note: evaluation.onFail === "stop"
+                  ? "Condición no cumplida: el flujo se detiene."
+                  : "Condición no cumplida: se omiten los pasos restantes del bloque.",
+              });
+            }
+          } else if (step.type === "send_transaction") {
             const requestedAsset = String(step.params.asset || "SOL").toUpperCase();
             const payload = { to: step.params.to, amount: step.params.amount, asset: requestedAsset };
             if (financialAutomation) {
@@ -786,6 +862,7 @@ Deno.serve(async (req) => {
               executionContext.last = stepOutput;
             }
           }
+          cursor.advance();
         } catch (e) {
           logs.push({ step: step.type, stepIndex, error: String(e) });
           blockStep(stepIndex);

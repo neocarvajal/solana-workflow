@@ -291,6 +291,51 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     { key: "body", label: "Body (JSON)", type: "textarea", placeholder: '{ "key": "value" }', description: "Request body for POST/PUT", json: true },
   ],
 
+  condition: [
+    {
+      key: "left", label: "Valor a evaluar", type: "text",
+      placeholder: "{{http.status}}",
+      description: "Usa {{...}} para leer el contexto. Ejemplos: {{http.status}}, {{http.json.message}}, {{steps.0.json.total}}, {{loop.index}}.",
+    },
+    {
+      key: "operator", label: "Operador", type: "select",
+      options: [
+        { value: "==", label: "Igual (==)" },
+        { value: "!=", label: "Distinto (!=)" },
+        { value: ">", label: "Mayor que (>)" },
+        { value: "<", label: "Menor que (<)" },
+        { value: "contains", label: "Contiene" },
+        { value: "exists", label: "Existe (no vacío)" },
+        { value: "truthy", label: "Es verdadero" },
+      ],
+    },
+    {
+      key: "right", label: "Valor de comparación", type: "text",
+      placeholder: "200",
+      description: "Se compara con el valor de arriba. Se resuelven plantillas {{...}}.",
+      showWhen: { key: "operator", equals: ["==", "!=", ">", "<", "contains"] },
+    },
+    {
+      key: "onFail", label: "Si no se cumple", type: "select",
+      options: [
+        { value: "stop", label: "Detener el workflow" },
+        { value: "skip", label: "Saltar hasta el final del bloque (reanuda en la siguiente iteración)" },
+      ],
+      description: "El resultado siempre queda disponible en {{steps.n.conditionMet}}.",
+    },
+  ],
+
+  repeater: [
+    {
+      key: "count", label: "Iteraciones", type: "number", placeholder: "3",
+      description: "Número de veces que se ejecuta el bloque. Máximo de seguridad: 50.",
+    },
+    {
+      key: "blockSteps", label: "Pasos en el bloque", type: "number", placeholder: "1",
+      description: "Cuántos pasos siguientes se repiten (empezando por el nodo inmediatamente posterior). Máximo: 50.",
+    },
+  ],
+
   ai_decision: [
     { key: "prompt", label: "AI Prompt", type: "textarea", placeholder: "Analyze the data and decide next action.", description: "Instruction for the AI agent" },
   ],
@@ -902,6 +947,18 @@ const NodeSettingsModal: React.FC<{
                   ? `Se activa en cada comprobación y reporta el precio actual de ${params.asset || "el token"}.`
                   : `Se activa si ${params.asset || "el token"} está ${params.condition === "above" ? "por encima" : "por debajo"} de $${params.value ?? 0}.`}
             </p>
+          )}
+
+          {(node.module.type === "condition" || node.module.type === "repeater") && (
+            <section className="mt-3 rounded-lg border border-border/40 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">Variables de control de flujo</p>
+              <p className="mt-1">
+                Los pasos del bloque pueden usar {"{{loop.index}}"} (iteración actual, desde 0) y {"{{loop.count}}"} (total de iteraciones).
+              </p>
+              <p className="mt-1">
+                Cada If guarda su resultado en {"{{steps.n.conditionMet}}"}; con “saltar” el flujo continúa después del bloque y, si hay un Repeater, pasa a la siguiente iteración.
+              </p>
+            </section>
           )}
 
           {node.module.type === "swap" && (

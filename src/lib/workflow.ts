@@ -1,6 +1,6 @@
 import {
-  Activity, Bell, Braces, Clock, Droplets, Gift, Globe, LineChart, Send,
-  Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
+  Activity, Bell, Braces, Clock, Droplets, Gift, GitBranch, Globe, LineChart,
+  Repeat2, Send, Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
 } from "lucide-react";
 
 import {
@@ -19,7 +19,8 @@ export type TriggerType =
 export type StepType =
   | "send_transaction" | "send_alert" | "http_request"
   | "ai_decision" | "dexscreener_lookup" | "swap"
-  | "raydium_lookup" | "clmm_position" | "harvest_rewards";
+  | "raydium_lookup" | "clmm_position" | "harvest_rewards"
+  | "condition" | "repeater";
 
 export interface Workflow {
   name: string;
@@ -104,6 +105,14 @@ export const STEP_MODULES: ModuleDef[] = [
   {
     type: "http_request", kind: "step", name: "HTTP Request", description: "Llama a una API externa", color: "#2196F3", icon: Globe,
     defaultParams: { method: "POST", url: "", body: {} }
+  },
+  {
+    type: "condition", kind: "step", name: "If / Condition", description: "Evalúa el contexto y decide si el flujo continúa", color: "#F97316", icon: GitBranch,
+    defaultParams: { left: "{{last.ok}}", operator: "truthy", right: "", onFail: "stop" }
+  },
+  {
+    type: "repeater", kind: "step", name: "Repeater", description: "Repite los siguientes pasos N veces", color: "#6366F1", icon: Repeat2,
+    defaultParams: { count: 3, blockSteps: 1 }
   },
   {
     type: "ai_decision", kind: "step", name: "AI Agent", description: "Razonamiento del AI Agent con LLM", color: "#10A37F", icon: Sparkles,

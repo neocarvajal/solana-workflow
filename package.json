@@ -7,7 +7,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "validate:flow": "node scripts/validate-flow-control.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.9.0",
