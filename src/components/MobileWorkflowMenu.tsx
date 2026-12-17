@@ -12,7 +12,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  clearOnchainMeta,
   getScenarioName,
+  setEditingId,
   setFlowNodes,
   setScenarioName,
   setWorkflowId,
@@ -51,6 +53,8 @@ const MobileWorkflowMenu: React.FC = () => {
   const handleNew = () => {
     setOpen(false);
     setWorkflowId(null);
+    clearOnchainMeta();
+    setEditingId(null);
     setFlowNodes([]);
     setScenarioName("New Scenario");
     setName("New Scenario");

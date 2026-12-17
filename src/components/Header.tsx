@@ -2,7 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/router';
 import { Database, Plus, LayoutDashboard } from 'lucide-react';
 import SettingsDialog from './SettingsDialog';
-import { getScenarioName, setScenarioName, subscribeWorkflow, setFlowNodes, setWorkflowId } from '@/lib/workflowStore';
+import {
+  clearOnchainMeta,
+  getScenarioName,
+  setEditingId,
+  setFlowNodes,
+  setScenarioName,
+  setWorkflowId,
+  subscribeWorkflow,
+} from '@/lib/workflowStore';
 
 const Header: React.FC = () => {
   const [name, setName] = useState(getScenarioName());
@@ -25,6 +33,8 @@ const Header: React.FC = () => {
 
   const handleNew = () => {
     setWorkflowId(null);
+    clearOnchainMeta();
+    setEditingId(null);
     setFlowNodes([]);
     setScenarioName("Nuevo escenario");
     router.push("/dashboard");
