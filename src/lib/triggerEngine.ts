@@ -1,4 +1,10 @@
 import { getPriceData } from "@/lib/price";
+import {
+  fetchRaydiumPool,
+  raydiumMetricValue,
+  raydiumPoolMetrics,
+  type RaydiumPoolMetrics,
+} from "@/lib/raydium";
 import type { FlowNode } from "@/lib/workflow";
 
 export interface TriggerEvaluation {
@@ -25,6 +31,10 @@ export class TriggerEngine {
     switch (node.module.type) {
       case "price_monitor":
         return await this.evaluatePriceMonitor(params);
+      case "dexscreener_pair":
+        return await this.evaluateDexScreenerPair(params);
+      case "raydium_pool":
+        return await this.evaluateRaydiumPool(params);
       case "schedule":
         return await this.evaluateSchedule(params);
       case "webhook":
@@ -82,11 +92,105 @@ export class TriggerEngine {
     }
   }
 
-  private async evaluateSchedule(params: any): Promise<TriggerEvaluation> {
+  private async evaluateDexScreenerPair(params: any): Promise<TriggerEvaluation> {
+    const pairAddress = String(params?.pairAddress || "").trim();
+    if (!pairAddress) {
+      return { triggered: false, data: { pairAddress } };
+    }
+
+    const res = await fetch(`https://api.dexscreener.com/latest/dex/pairs/solana/${pairAddress}`);
+    const data = res.ok ? await res.json() : null;
+    const pair = data?.pairs?.[0];
+
+    if (!pair) {
+      return { triggered: false, data: { pairAddress } };
+    }
+
+    const metric = String(params?.metric || "price");
+    const value =
+      metric === "price"
+        ? Number(pair.priceUsd)
+        : metric === "volume"
+          ? Number(pair?.volume?.h24)
+          : Number(pair?.liquidity?.usd);
+    const threshold = Number(params?.value);
+    const condition = String(params?.condition || "above");
+    const finite = Number.isFinite(value);
+
+    const evaluationData = {
+      asset: String(pair?.baseToken?.symbol || "").toUpperCase(),
+      pairAddress,
+      pair: `${pair?.baseToken?.symbol || "?"}/${pair?.quoteToken?.symbol || "?"}`,
+      price: metric === "price" && finite ? value : undefined,
+      metric,
+      value: finite ? value : null,
+      condition,
+      threshold: Number.isFinite(threshold) ? threshold : null,
+    };
+
+    if (condition === "price") {
+      return { triggered: finite, data: evaluationData };
+    }
+    return {
+      triggered: finite && (condition === "above" ? value > threshold : value < threshold),
+      data: evaluationData,
+    };
+  }
+
+  private async evaluateRaydiumPool(params: any): Promise<TriggerEvaluation> {
+    const poolId = String(params?.poolId || "").trim();
+    const mintA = String(params?.mintA || "").trim();
+    const mintB = String(params?.mintB || "").trim();
+    const metric = String(params?.metric || "price");
+    const condition = String(params?.condition || "below");
+    const threshold = Number(params?.value);
+
+    if (!poolId && !(mintA && mintB)) {
+      return { triggered: false, data: { poolId, metric, condition, threshold } };
+    }
+
+    let pool: any = null;
+    try {
+      pool = await fetchRaydiumPool({ poolId: poolId || undefined, mintA: mintA || undefined, mintB: mintB || undefined });
+    } catch (error) {
+      console.error("Raydium pool trigger error:", error);
+      return { triggered: false, data: { poolId, metric, condition, threshold } };
+    }
+
+    const metrics: RaydiumPoolMetrics | null = raydiumPoolMetrics(pool);
+    const value = raydiumMetricValue(metrics, metric);
+    const finite = value !== null && Number.isFinite(value);
+
+    const data = {
+      asset: metrics?.pair || "",
+      poolId: metrics?.poolId || poolId,
+      pair: metrics?.pair || "",
+      metric,
+      price: metrics?.price ?? null,
+      tvl: metrics?.tvl ?? null,
+      volume24h: metrics?.volume24h ?? null,
+      fee24h: metrics?.fee24h ?? null,
+      apr: metrics?.apr ?? null,
+      value: finite ? value : null,
+      condition,
+      threshold: Number.isFinite(threshold) ? threshold : null,
+    };
+
+    if (condition === "price") {
+      return { triggered: finite, data };
+    }
+    return {
+      triggered: finite && (condition === "above" ? value > threshold : value < threshold),
+      data,
+    };
+  }
+
+  private async evaluateSchedule(_params: any): Promise<TriggerEvaluation> {
     return {
       triggered: true,
       data: {
-        schedule: params.every || params.cron || "manual",
+        // Cadence comes from the global scheduler, not from node params.
+        schedule: "global",
       },
     };
   }

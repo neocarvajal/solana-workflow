@@ -21,8 +21,17 @@ export const VAULT_PROGRAM_ID = new PublicKey(
 const POLICY_SEED = "vault-policy";
 const VAULT_SEED = "vault";
 const MAX_WORKFLOW_ID_BYTES = 64;
+const MEMO_PROGRAM_ID = new PublicKey(
+  "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+/** Unique marker so a landed transaction can be recognised after a wallet/RPC error. */
+function makeTxReference(): string {
+  const uuid = globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+  return `solflows-vault:${uuid}`;
+}
 
 export type VaultPolicy = {
   owner: string;
@@ -75,11 +84,49 @@ async function sha256(value: string | Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(digest);
 }
 
+export function vaultScopeId(workflowId: string, nodeKey?: string | null): string {
+  const base = String(workflowId || "").trim();
+  const key = String(nodeKey || "").trim();
+  if (!base) return base;
+  const scoped = key ? `${base}#${key}` : base;
+  // The on-chain program stores this id as a string and rejects more than 64
+  // bytes. UUID workflow ids + UUID node keys (36 + 1 + 36) exceed that, so we
+  // derive a compact, deterministic id only for the over-long cases. Short ids
+  // (e.g. "#alert-1") are returned unchanged so existing policies stay valid.
+  if (Buffer.byteLength(scoped, "utf8") <= MAX_WORKFLOW_ID_BYTES) return scoped;
+  return compactVaultScopeId(scoped);
+}
+
+/**
+ * Deterministic short identifier for scoped ids that exceed the on-chain
+ * 64-byte limit. Must stay byte-for-byte in sync with the Deno copy in
+ * supabase/functions/_shared/vault.ts (both sides derive the same PDA).
+ */
+export function compactVaultScopeId(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  const a = h1.toString(16).padStart(8, "0");
+  const b = h2.toString(16).padStart(8, "0");
+  return `wf${a}${b}`;
+}
+
+export function vaultScopeLabel(nodeKey?: string | null): string {
+  const key = String(nodeKey || "").trim();
+  return key ? `nodo ${key}` : "workflow";
+}
+
 export async function getVaultAddresses(
   owner: PublicKey,
   workflowId: string,
+  nodeKey?: string | null,
 ): Promise<VaultAddresses> {
-  const workflowHash = await sha256(workflowId);
+  const scopedId = vaultScopeId(workflowId, nodeKey);
+  const workflowHash = await sha256(scopedId);
   const policy = PublicKey.findProgramAddressSync(
     [Buffer.from(POLICY_SEED), owner.toBuffer(), Buffer.from(workflowHash)],
     VAULT_PROGRAM_ID,
@@ -234,13 +281,15 @@ export async function fetchVaultActivity(
 export async function fetchVaultSnapshot(
   owner: PublicKey,
   workflowId: string,
-  connection: Connection = appConnection,
+  connection?: Connection,
+  nodeKey?: string | null,
 ): Promise<VaultSnapshot> {
-  const addresses = await getVaultAddresses(owner, workflowId);
+  const conn = connection || appConnection;
+  const addresses = await getVaultAddresses(owner, workflowId, nodeKey);
   const [account, balanceLamports, rentExemptionLamports] = await Promise.all([
-    connection.getAccountInfo(addresses.policy),
-    connection.getBalance(addresses.vault),
-    connection.getMinimumBalanceForRentExemption(0),
+    conn.getAccountInfo(addresses.policy),
+    conn.getBalance(addresses.vault),
+    conn.getMinimumBalanceForRentExemption(0),
   ]);
 
   if (account && !account.owner.equals(VAULT_PROGRAM_ID)) {
@@ -255,9 +304,9 @@ export async function fetchVaultSnapshot(
   if (policyData && policyData.assetMint !== PublicKey.default.toBase58()) {
     const mint = new PublicKey(policyData.assetMint);
     const vaultAta = getAssociatedTokenAddressSync(mint, addresses.vault, true);
-    const ataAccount = await connection.getAccountInfo(vaultAta);
+    const ataAccount = await conn.getAccountInfo(vaultAta);
     tokenBalanceBaseUnits = ataAccount
-      ? BigInt((await connection.getTokenAccountBalance(vaultAta)).value.amount)
+      ? BigInt((await conn.getTokenAccountBalance(vaultAta)).value.amount)
       : BigInt(0);
   }
 
@@ -275,9 +324,88 @@ export async function isVaultConfigured(
   owner: PublicKey,
   workflowId: string,
   connection: Connection = appConnection,
+  nodeKey?: string | null,
 ): Promise<boolean> {
-  const snapshot = await fetchVaultSnapshot(owner, workflowId, connection);
+  const snapshot = await fetchVaultSnapshot(owner, workflowId, connection, nodeKey);
   return Boolean(snapshot.policyData);
+}
+
+/**
+ * Waits for a signature using HTTP signature statuses only.
+ *
+ * Wallet adapters such as Phantom broadcast through their own RPC and may use a
+ * fresher blockhash than the one attached here. `connection.confirmTransaction`
+ * with a blockhash strategy then throws `TransactionExpiredBlockheightExceededError`
+ * (or its devnet WebSocket subscription drops) even though the transaction
+ * already landed. Polling `getSignatureStatuses` avoids both false failures.
+ */
+async function confirmVaultSignature(
+  connection: Connection,
+  signature: string,
+): Promise<void> {
+  const POLL_INTERVAL_MS = 1_000;
+  const TIMEOUT_MS = 60_000;
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < TIMEOUT_MS) {
+    const { value } = await connection.getSignatureStatuses([signature], {
+      searchTransactionHistory: true,
+    });
+    const status = value[0];
+    if (status) {
+      if (status.err) {
+        throw new Error(
+          `La transacción falló en la red: ${JSON.stringify(status.err)}`,
+        );
+      }
+      if (
+        status.confirmationStatus === "confirmed" ||
+        status.confirmationStatus === "finalized"
+      ) {
+        return;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+
+  // The signature may be known without an explicit commitment level. If there
+  // is no error the transaction landed, so do not report a false failure.
+  const { value } = await connection.getSignatureStatuses([signature], {
+    searchTransactionHistory: true,
+  });
+  if (value[0] && !value[0].err) return;
+  throw new Error(
+    "La transacción fue enviada pero no se pudo confirmar a tiempo. Revisa el explorer antes de reintentar.",
+  );
+}
+
+/**
+ * Best-effort lookup of a transaction that reached the cluster even when the
+ * wallet or RPC reported an error. The memo reference attached to every vault
+ * transaction makes the match unambiguous.
+ */
+async function findLandedReference(
+  connection: Connection,
+  owner: PublicKey,
+  reference: string,
+): Promise<string | null> {
+  try {
+    const signatures = await connection.getSignaturesForAddress(owner, { limit: 25 });
+    const transactions = await connection.getTransactions(
+      signatures.map((entry) => entry.signature),
+      { commitment: "confirmed", maxSupportedTransactionVersion: 1 },
+    );
+    for (let i = 0; i < transactions.length; i++) {
+      const meta = transactions[i]?.meta;
+      if (!meta || meta.err) continue;
+      if ((meta.logMessages || []).some((line) => line.includes(reference))) {
+        return signatures[i].signature;
+      }
+    }
+  } catch {
+    // Reconciliation is opportunistic; the original error is still reported.
+  }
+  return null;
 }
 
 async function sendVaultTransaction(
@@ -286,21 +414,34 @@ async function sendVaultTransaction(
   connection: Connection,
 ): Promise<string> {
   if (!wallet.publicKey) throw new Error("Conecta tu wallet para firmar");
-  const transaction = new Transaction().add(...instructions);
+  const reference = makeTxReference();
+  const transaction = new Transaction()
+    .add(...instructions)
+    .add(new TransactionInstruction({
+      programId: MEMO_PROGRAM_ID,
+      keys: [{ pubkey: wallet.publicKey, isSigner: true, isWritable: false }],
+      data: Buffer.from(reference, "utf8"),
+    }));
   transaction.feePayer = wallet.publicKey;
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash("confirmed");
+  const { blockhash } = await connection.getLatestBlockhash("confirmed");
   transaction.recentBlockhash = blockhash;
 
-  const signature = await wallet.sendTransaction(transaction, connection, {
-    skipPreflight: false,
-    preflightCommitment: "confirmed",
-  });
-  await connection.confirmTransaction(
-    { signature, blockhash, lastValidBlockHeight },
-    "confirmed",
-  );
-  return signature;
+  try {
+    const signature = await wallet.sendTransaction(transaction, connection, {
+      skipPreflight: false,
+      preflightCommitment: "confirmed",
+    });
+    await confirmVaultSignature(connection, signature);
+    return signature;
+  } catch (error) {
+    // A wallet may broadcast through its own RPC and then fail while waiting
+    // for its own confirmation, and an RPC can return a transient "Internal
+    // error" for a transaction that already landed. Never report a false
+    // failure when the memo shows the operation succeeded on chain.
+    const landed = await findLandedReference(connection, wallet.publicKey, reference);
+    if (landed) return landed;
+    throw error;
+  }
 }
 
 async function initializeInstruction(args: {
@@ -349,6 +490,7 @@ export async function initializeVaultPolicy(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   destination: string;
   maxPerRunLamports: number;
   maxTotalLamports: number;
@@ -365,7 +507,8 @@ export async function initializeVaultPolicy(args: {
     : PublicKey.default;
   const keeper = args.keeper?.trim() ? new PublicKey(args.keeper.trim()) : null;
   if (!keeper) throw new Error("La política requiere un ejecutor autorizado");
-  const addresses = await getVaultAddresses(args.owner, args.workflowId);
+  const scopedWorkflowId = vaultScopeId(args.workflowId, args.nodeKey);
+  const addresses = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   if (destination.equals(addresses.vault)) {
     throw new Error("El destino no puede ser la propia bóveda");
   }
@@ -376,7 +519,7 @@ export async function initializeVaultPolicy(args: {
     owner: args.owner,
     policy: addresses.policy,
     vault: addresses.vault,
-    workflowId: args.workflowId,
+    workflowId: scopedWorkflowId,
     workflowHash: addresses.workflowHash,
     destination,
     assetMint,
@@ -393,6 +536,7 @@ export async function updateVaultPolicy(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   destination: string;
   maxPerRunLamports: number;
   maxTotalLamports: number;
@@ -409,7 +553,7 @@ export async function updateVaultPolicy(args: {
     : PublicKey.default;
   const keeper = args.keeper?.trim() ? new PublicKey(args.keeper.trim()) : null;
   if (!keeper) throw new Error("La política requiere un ejecutor autorizado");
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   if (destination.equals(vault)) {
     throw new Error("El destino no puede ser la propia bóveda");
   }
@@ -441,12 +585,13 @@ export async function depositVaultSol(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   amountLamports: number;
   connection?: Connection;
 }): Promise<string> {
   if (args.amountLamports <= 0) throw new Error("El depósito debe ser mayor que cero");
   const connection = args.connection || appConnection;
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -464,12 +609,13 @@ export async function withdrawVaultSol(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   amountLamports: number;
   connection?: Connection;
 }): Promise<string> {
   if (args.amountLamports <= 0) throw new Error("No hay fondos disponibles para retirar");
   const connection = args.connection || appConnection;
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -487,11 +633,12 @@ export async function setVaultPaused(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   paused: boolean;
   connection?: Connection;
 }): Promise<string> {
   const connection = args.connection || appConnection;
-  const { policy } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const instruction = new TransactionInstruction({
     programId: VAULT_PROGRAM_ID,
     keys: [
@@ -543,6 +690,7 @@ export async function depositVaultSpl(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   mint: string;
   amountBaseUnits: number;
   connection?: Connection;
@@ -555,7 +703,7 @@ export async function depositVaultSpl(args: {
   if (mint.equals(PublicKey.default)) {
     throw new Error("Usa depositVaultSol para depositar SOL");
   }
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const setup = await ensureTokenAccounts({
     owner: args.owner,
     vault,
@@ -587,6 +735,7 @@ export async function withdrawVaultSpl(args: {
   wallet: VaultWallet;
   owner: PublicKey;
   workflowId: string;
+  nodeKey?: string | null;
   mint: string;
   amountBaseUnits: number;
   connection?: Connection;
@@ -599,7 +748,7 @@ export async function withdrawVaultSpl(args: {
   if (mint.equals(PublicKey.default)) {
     throw new Error("Usa withdrawVaultSol para retirar SOL");
   }
-  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId);
+  const { policy, vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
   const setup = await ensureTokenAccounts({
     owner: args.owner,
     vault,
@@ -625,4 +774,213 @@ export async function withdrawVaultSpl(args: {
     ]),
   });
   return sendVaultTransaction(args.wallet, [...setup, instruction], connection);
+}
+
+const WSOL_MINT = new PublicKey("So11111111111111111111111111111111111111112");
+
+async function buildPrepareSwapAccountInstructions(args: {
+  owner: PublicKey;
+  vault: PublicKey;
+  destination: PublicKey;
+  outputMint: PublicKey;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  connection: Connection;
+}): Promise<{ instructions: TransactionInstruction[]; created: string[] }> {
+  const instructions: TransactionInstruction[] = [];
+  const created: string[] = [];
+
+  const maybeCreateAta = async (mint: PublicKey, ataOwner: PublicKey, label: string) => {
+    const ata = getAssociatedTokenAddressSync(mint, ataOwner, true);
+    const info = await args.connection.getAccountInfo(ata);
+    if (!info) {
+      instructions.push(
+        createAssociatedTokenAccountInstruction(args.owner, ata, ataOwner, mint),
+      );
+      created.push(`${label}:${ata.toBase58()}`);
+    }
+  };
+
+  if (!args.outputIsNative) {
+    await maybeCreateAta(args.outputMint, args.vault, "vault_output");
+    await maybeCreateAta(args.outputMint, args.destination, "destination_output");
+  }
+  // El router de Raydium crea y cierra su propia cuenta WSOL temporal cuando
+  // hay SOL nativo. Crear una ATA WSOL permanente aquí es contraproducente:
+  // el primer swap la cerraría y las ejecuciones siguientes fallarían.
+  return { instructions, created };
+}
+
+/**
+ * Crea por adelantado las ATAs que el swap del vault puede necesitar.
+ * El pagador es el usuario (owner), no el ejecutor. Es idempotente.
+ */
+export async function prepareVaultSwapAccounts(args: {
+  wallet: VaultWallet;
+  owner: PublicKey;
+  workflowId: string;
+  nodeKey?: string | null;
+  outputMint: string; // mint SPL de salida; usa la mint de SOL para salida nativa
+  destination: string;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  connection?: Connection;
+}): Promise<{ signature: string | null; created: string[] }> {
+  const connection = args.connection || appConnection;
+  const { vault } = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
+  const built = await buildPrepareSwapAccountInstructions({
+    owner: args.owner,
+    vault,
+    destination: new PublicKey(args.destination),
+    outputMint: new PublicKey(args.outputMint),
+    inputIsNative: args.inputIsNative,
+    outputIsNative: args.outputIsNative,
+    connection,
+  });
+  if (built.instructions.length === 0) return { signature: null, created: [] };
+  const signature = await sendVaultTransaction(args.wallet, built.instructions, connection);
+  return { signature, created: built.created };
+}
+
+/**
+ * Configura por completo un swap de bóveda en UNA sola transacción:
+ * política, depósito del activo de origen, ATAs de salida y buffer SOL de gas.
+ * El usuario firma una sola vez y el nodo queda listo para ejecutarse.
+ */
+export async function setupVaultSwap(args: {
+  wallet: VaultWallet;
+  owner: PublicKey;
+  workflowId: string;
+  nodeKey: string;
+  fromMint: string;
+  toMint: string;
+  amountBaseUnits: number;
+  maxPerRunBaseUnits: number;
+  maxTotalBaseUnits: number;
+  minIntervalSeconds: number;
+  keeper: string;
+  existingPolicy: boolean;
+  bufferLamports?: number;
+  connection?: Connection;
+}): Promise<{ signature: string; created: string[] }> {
+  const connection = args.connection || appConnection;
+  const fromMint = new PublicKey(args.fromMint);
+  const toMint = new PublicKey(args.toMint);
+  const inputIsNative = fromMint.equals(PublicKey.default);
+  const outputIsNative = toMint.equals(PublicKey.default);
+  const outputTradeMint = outputIsNative ? WSOL_MINT : toMint;
+  const destination = args.owner; // en swaps el destino final es la propia wallet
+  const addresses = await getVaultAddresses(args.owner, args.workflowId, args.nodeKey);
+  const keeper = new PublicKey(args.keeper);
+  if (destination.equals(addresses.vault)) {
+    throw new Error("El destino no puede ser la propia bóveda");
+  }
+
+  const instructions: TransactionInstruction[] = [];
+
+  if (args.existingPolicy) {
+    instructions.push(
+      new TransactionInstruction({
+        programId: VAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: args.owner, isSigner: true, isWritable: false },
+          { pubkey: addresses.policy, isSigner: false, isWritable: true },
+        ],
+        data: Buffer.concat([
+          await discriminator("update_policy"),
+          destination.toBuffer(),
+          encodeU64(args.maxPerRunBaseUnits),
+          encodeU64(args.maxTotalBaseUnits),
+          encodeI64(args.minIntervalSeconds),
+          encodeI64(0),
+          Buffer.concat([Buffer.from([1]), keeper.toBuffer()]),
+          fromMint.toBuffer(),
+        ]),
+      }),
+    );
+  } else {
+    instructions.push(
+      await initializeInstruction({
+        owner: args.owner,
+        policy: addresses.policy,
+        vault: addresses.vault,
+        workflowId: vaultScopeId(args.workflowId, args.nodeKey),
+        workflowHash: addresses.workflowHash,
+        destination,
+        assetMint: fromMint,
+        maxPerRun: args.maxPerRunBaseUnits,
+        maxTotal: args.maxTotalBaseUnits,
+        minIntervalSeconds: args.minIntervalSeconds,
+        expiresAt: 0,
+        keeper,
+      }),
+    );
+  }
+
+  if (!inputIsNative) {
+    instructions.push(
+      ...await ensureTokenAccounts({
+        owner: args.owner,
+        vault: addresses.vault,
+        mint: fromMint,
+        connection,
+      }),
+    );
+  }
+
+  const prepared = await buildPrepareSwapAccountInstructions({
+    owner: args.owner,
+    vault: addresses.vault,
+    destination,
+    outputMint: outputTradeMint,
+    inputIsNative,
+    outputIsNative,
+    connection,
+  });
+  instructions.push(...prepared.instructions);
+
+  if (inputIsNative) {
+    instructions.push(
+      SystemProgram.transfer({
+        fromPubkey: args.owner,
+        toPubkey: addresses.vault,
+        lamports: args.amountBaseUnits,
+      }),
+    );
+  } else {
+    const vaultAta = getAssociatedTokenAddressSync(fromMint, addresses.vault, true);
+    const ownerAta = getAssociatedTokenAddressSync(fromMint, args.owner, true);
+    instructions.push(
+      new TransactionInstruction({
+        programId: VAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: args.owner, isSigner: true, isWritable: true },
+          { pubkey: addresses.policy, isSigner: false, isWritable: false },
+          { pubkey: addresses.vault, isSigner: false, isWritable: false },
+          { pubkey: fromMint, isSigner: false, isWritable: false },
+          { pubkey: ownerAta, isSigner: false, isWritable: true },
+          { pubkey: vaultAta, isSigner: false, isWritable: true },
+          { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data: Buffer.concat([
+          await discriminator("deposit_spl"),
+          encodeU64(args.amountBaseUnits),
+        ]),
+      }),
+    );
+  }
+
+  const bufferLamports = args.bufferLamports ?? 10_000_000;
+  if (bufferLamports > 0) {
+    instructions.push(
+      SystemProgram.transfer({
+        fromPubkey: args.owner,
+        toPubkey: addresses.vault,
+        lamports: bufferLamports,
+      }),
+    );
+  }
+
+  const signature = await sendVaultTransaction(args.wallet, instructions, connection);
+  return { signature, created: prepared.created };
 }

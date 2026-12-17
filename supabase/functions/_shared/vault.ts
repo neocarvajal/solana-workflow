@@ -86,6 +86,33 @@ export async function getVaultAddresses(
   return { policy, vault, workflowHash };
 }
 
+/**
+ * Builds the per-node workflow id. Over-long ids (UUID + "#" + UUID) are
+ * compacted deterministically to fit the on-chain 64-byte limit. Keep this in
+ * sync with src/lib/vault.ts.
+ */
+export function vaultScopeId(workflowId: string, nodeKey?: string | null): string {
+  const base = String(workflowId || "").trim();
+  const key = String(nodeKey || "").trim();
+  if (!base) return base;
+  const scoped = key ? `${base}#${key}` : base;
+  if (Buffer.byteLength(scoped, "utf8") <= MAX_WORKFLOW_ID_BYTES) return scoped;
+  return compactVaultScopeId(scoped);
+}
+
+export function compactVaultScopeId(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ code, 0x85ebca6b) >>> 0;
+  }
+  const a = h1.toString(16).padStart(8, "0");
+  const b = h2.toString(16).padStart(8, "0");
+  return `wf${a}${b}`;
+}
+
 function readPubkey(data: Uint8Array, offset: number): PublicKey {
   return new PublicKey(data.subarray(offset, offset + 32));
 }
@@ -183,7 +210,7 @@ export async function buildExecuteTransferSolInstruction(args: {
       { pubkey: args.policy, isSigner: false, isWritable: true },
       { pubkey: args.vault, isSigner: false, isWritable: true },
       { pubkey: args.destination, isSigner: false, isWritable: true },
-      { pubkey: args.crank, isSigner: true, isWritable: false },
+      { pubkey: args.crank, isSigner: true, isWritable: true },
       { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ],
     data: Buffer.concat([
@@ -237,17 +264,97 @@ export async function buildExecuteTransferSplInstruction(args: {
     programId: VAULT_PROGRAM_ID,
     keys: [
       { pubkey: args.policy, isSigner: false, isWritable: true },
-      { pubkey: args.vault, isSigner: false, isWritable: false },
+      { pubkey: args.vault, isSigner: false, isWritable: true },
       { pubkey: args.assetMint, isSigner: false, isWritable: false },
       { pubkey: args.vaultAta, isSigner: false, isWritable: true },
       { pubkey: args.destination, isSigner: false, isWritable: false },
       { pubkey: args.destinationAta, isSigner: false, isWritable: true },
-      { pubkey: args.crank, isSigner: true, isWritable: false },
+      { pubkey: args.crank, isSigner: true, isWritable: true },
       { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ],
     data: Buffer.concat([
       Buffer.from(discriminator),
       encodeU64(args.amountBaseUnits),
     ]),
+  });
+}
+
+export type SwapCpiPayload = {
+  /** Indexes into the remaining accounts of the parent instruction. */
+  accountIndexes: number[];
+  /** Raw instruction data forwarded to the Raydium router. */
+  data: Uint8Array;
+};
+
+function encodeBytes(values: Uint8Array): Buffer {
+  const out = Buffer.alloc(4 + values.length);
+  out.writeUInt32LE(values.length, 0);
+  Buffer.from(values).copy(out, 4);
+  return out;
+}
+
+/**
+ * Builds `execute_swap`. The Raydium route is forwarded as CPI payloads and
+ * the vault PDA is the only signer the program grants.
+ */
+export async function buildExecuteSwapInstruction(args: {
+  policy: PublicKey;
+  vault: PublicKey;
+  destination: PublicKey;
+  vaultInputAta: PublicKey;
+  vaultOutputAta: PublicKey;
+  destinationOutputAta: PublicKey;
+  outputMint: PublicKey;
+  swapProgram: PublicKey;
+  crank: PublicKey;
+  amountIn: number | bigint;
+  minAmountOut: number | bigint;
+  inputIsNative: boolean;
+  outputIsNative: boolean;
+  cpis: SwapCpiPayload[];
+  remainingAccounts: { pubkey: PublicKey; isWritable: boolean }[];
+}): Promise<TransactionInstruction> {
+  const discriminator = (await sha256("global:execute_swap")).subarray(0, 8);
+  const cpiBuffers: Buffer[] = [];
+  for (const cpi of args.cpis) {
+    cpiBuffers.push(encodeBytes(Uint8Array.from(cpi.accountIndexes)));
+    cpiBuffers.push(encodeBytes(cpi.data));
+  }
+  const cpiCount = Buffer.alloc(4);
+  cpiCount.writeUInt32LE(args.cpis.length, 0);
+
+  const data = Buffer.concat([
+    Buffer.from(discriminator),
+    encodeU64(args.amountIn),
+    encodeU64(args.minAmountOut),
+    Buffer.from([args.inputIsNative ? 1 : 0, args.outputIsNative ? 1 : 0]),
+    cpiCount,
+    ...cpiBuffers,
+  ]);
+
+  const keys = [
+    { pubkey: args.policy, isSigner: false, isWritable: true },
+    { pubkey: args.vault, isSigner: false, isWritable: true },
+    { pubkey: args.destination, isSigner: false, isWritable: true },
+    { pubkey: args.vaultInputAta, isSigner: false, isWritable: true },
+    { pubkey: args.vaultOutputAta, isSigner: false, isWritable: true },
+    { pubkey: args.destinationOutputAta, isSigner: false, isWritable: true },
+    { pubkey: args.outputMint, isSigner: false, isWritable: false },
+    { pubkey: args.swapProgram, isSigner: false, isWritable: false },
+    { pubkey: args.crank, isSigner: true, isWritable: true },
+    { pubkey: TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+    ...args.remainingAccounts.map((account) => ({
+      pubkey: account.pubkey,
+      isSigner: false,
+      isWritable: account.isWritable,
+    })),
+  ];
+
+  return new TransactionInstruction({
+    programId: VAULT_PROGRAM_ID,
+    keys,
+    data,
   });
 }

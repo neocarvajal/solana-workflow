@@ -40,9 +40,11 @@ import {
 } from "@/lib/vault";
 import {
   getExecutionMode,
+  getOnchainMeta,
   getSettings,
   getWorkflowId,
   subscribeExecutionMode,
+  subscribeOnchainMeta,
 } from "@/lib/workflowStore";
 import { executionModeLabel } from "@/lib/schedule";
 import { explorerAddrUrl, shortAddr, solexplorerUrl, solscanUrl } from "@/lib/solana";
@@ -114,6 +116,9 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
   const [depositAmount, setDepositAmount] = useState("0.005");
   const [selectedAsset, setSelectedAsset] = useState<VaultAssetSymbol>("SOL");
   const [executionMode, setExecutionMode] = useState(getExecutionMode);
+  const [hasPublishedReference, setHasPublishedReference] = useState(
+    () => Boolean(getOnchainMeta().signature),
+  );
 
   const policy: VaultPolicy | null = snapshot?.policyData || null;
   const cluster = useCluster();
@@ -174,6 +179,15 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
 
   useEffect(() => {
     const unsubscribe = subscribeExecutionMode(setExecutionMode);
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeOnchainMeta((meta) => {
+      setHasPublishedReference(Boolean(meta?.signature));
+    });
     return () => {
       unsubscribe();
     };
@@ -292,6 +306,16 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
       return;
     }
     setError(null);
+    if (!policy && !hasPublishedReference) {
+      const message =
+        "Publica el workflow on-chain antes de crear la bóveda; de lo contrario quedaría inaccesible.";
+      setError(message);
+      toast.error(message, {
+        description:
+          "Usa «Publicar on-chain» en la barra inferior y vuelve a intentarlo.",
+      });
+      return;
+    }
     setBusy("save");
     try {
       const values = parseForm();
@@ -445,8 +469,13 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
       {!hideTrigger && (
         <SheetTrigger asChild>
           <button
-            className="flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-border px-2.5 py-2 text-xs hover:bg-muted sm:px-3 sm:text-sm"
-            title="Bóveda con límites on-chain"
+            disabled={!hasPublishedReference}
+            className="flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-border px-2.5 py-2 text-xs hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent sm:px-3 sm:text-sm"
+            title={
+              hasPublishedReference
+                ? "Bóveda con límites on-chain"
+                : "Publica el workflow on-chain para configurar la bóveda"
+            }
             aria-label="Abrir bóveda"
           >
             <Landmark className="h-4 w-4" />
@@ -455,7 +484,7 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
         </SheetTrigger>
       )}
 
-      <SheetContent className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[480px] sm:max-w-[480px] sm:p-6">
+      <SheetContent onInteractOutside={(e) => e.preventDefault()} className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[480px] sm:max-w-[480px] sm:p-6">
         <SheetHeader>
           <SheetTitle className="flex items-center justify-between gap-2 pr-8">
             <span className="flex min-w-0 items-center gap-2">
@@ -525,6 +554,24 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
               {error && (
                 <div className="rounded-xl border border-red-500/50 bg-red-500/10 p-3 text-sm text-red-300 shadow-[0_0_24px_rgba(239,68,68,0.12)]">
                   {error}
+                </div>
+              )}
+
+              {!policy && !hasPublishedReference && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-900 dark:border-amber-500/30 dark:text-amber-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <p className="min-w-0 flex-1">
+                    Este workflow aún no está publicado on-chain. La bóveda
+                    quedaría inaccesible si se pierde la sesión. Publícalo antes
+                    de crearla.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => window.dispatchEvent(new Event("publish-workflow"))}
+                    className="rounded-lg border border-amber-600/50 px-3 py-1.5 font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:border-amber-400/50 dark:text-amber-100 dark:hover:bg-amber-400/10"
+                  >
+                    Publicar on-chain
+                  </button>
                 </div>
               )}
 
@@ -711,7 +758,7 @@ const VaultPanel: React.FC<{ hideTrigger?: boolean }> = ({ hideTrigger = false }
               )}
 
               {executionMode !== "vault_transfer" && (
-                <div className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-200">
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-400/10 p-3 text-xs text-amber-900 dark:border-amber-400/30 dark:text-amber-200">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span>
                     El modo actual es <b>{executionModeLabel(executionMode)}</b>. Para usar

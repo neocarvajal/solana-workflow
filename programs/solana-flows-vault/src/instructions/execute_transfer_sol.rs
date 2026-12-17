@@ -25,6 +25,7 @@ pub struct ExecuteTransferSol<'info> {
     /// CHECK: Must match policy.destination; checked in the handler.
     #[account(mut)]
     pub destination: UncheckedAccount<'info>,
+    #[account(mut)]
     pub crank: Signer<'info>,
     pub system_program: Program<'info, System>,
 }
@@ -79,16 +80,20 @@ pub fn handle_execute_transfer_sol(
     require!(new_total <= policy.max_total, VaultError::AmountExceedsTotal);
 
     let rent = Rent::get()?;
-    let remaining = ctx
-        .accounts
-        .vault
-        .lamports()
+    let min_balance = rent.minimum_balance(0);
+    let vault_lamports = ctx.accounts.vault.lamports();
+    let remaining_after_amount = vault_lamports
         .checked_sub(amount)
         .ok_or(VaultError::InsufficientVaultBalance)?;
     require!(
-        remaining >= rent.minimum_balance(0),
+        remaining_after_amount >= min_balance,
         VaultError::RentExemptionViolation
     );
+    // Best-effort execution fee from the vault (user-funded buffer) to the
+    // executor. Never blocks the transfer for legacy vaults with no buffer.
+    let fee = remaining_after_amount
+        .saturating_sub(min_balance)
+        .min(EXECUTION_FEE_LAMPORTS);
 
     let workflow_id = policy.workflow_id.clone();
     let workflow_hash = policy.workflow_hash;
@@ -112,6 +117,20 @@ pub fn handle_execute_transfer_sol(
         ),
         amount,
     )?;
+
+    if fee > 0 {
+        system_program::transfer(
+            CpiContext::new_with_signer(
+                system_program::ID,
+                system_program::Transfer {
+                    from: ctx.accounts.vault.to_account_info(),
+                    to: ctx.accounts.crank.to_account_info(),
+                },
+                &[vault_signer_seeds],
+            ),
+            fee,
+        )?;
+    }
 
     policy.total_spent = new_total;
     policy.last_execution_at = now;

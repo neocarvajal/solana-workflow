@@ -7,6 +7,7 @@ const SYSTEM = `You translate natural language Solana automation requests into a
 - If recipientWallet is empty, set "to" field as an empty string ""
 - Do not invent wallet addresses
 - alertChannel default only if provided
+- Cadence is global: NEVER emit "interval" or "every" inside node params.
 - For price_monitor, "above"/"below" compare the current USD price with "value"; "change_pct" compares the absolute 24h change percentage with "value"; "price" only reports the current price and needs no "value".
 - Use "price" when the user only wants to know, check, or be notified of a token's current price without a threshold.
 - In send_alert messages, reference live trigger data with placeholders: {{asset}}, {{price}}, {{condition}}, {{value}}, {{priceChange24h}}. For a price alert use e.g. "Current {{asset}} price: {{price}}" instead of a static sentence.
@@ -21,9 +22,6 @@ You MUST output a valid JSON object matching this schema:
       "asset": "string (e.g. USDC)",
       "condition": "price" | "above" | "below" | "change_pct",
       "value": "number",
-      "interval": "1m" | "5m" | "15m" | "1h",
-      "cron": "string",
-      "every": "15m" | "1h" | "1d",
       "path": "string",
       "pairAddress": "string",
       "metric": "price" | "volume" | "liquidity"
@@ -85,6 +83,26 @@ function parseJsonContent(content: string): unknown {
   const candidate = start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
 
   return JSON.parse(candidate);
+}
+
+/** Cadence is global; never let a generated node carry its own interval. */
+function stripLegacyCadence(workflow: unknown): unknown {
+  if (!workflow || typeof workflow !== "object") return workflow;
+  const candidate = workflow as {
+    trigger?: { params?: Record<string, unknown> };
+    steps?: { params?: Record<string, unknown> }[];
+  };
+  if (candidate.trigger?.params) {
+    delete candidate.trigger.params.interval;
+    delete candidate.trigger.params.every;
+  }
+  for (const step of candidate.steps || []) {
+    if (step?.params) {
+      delete step.params.interval;
+      delete step.params.every;
+    }
+  }
+  return workflow;
 }
 
 async function callGroq(prompt: string, apiKey: string) {
@@ -236,7 +254,7 @@ Deno.serve(async (req) => {
       );
     }
 
-    return new Response(JSON.stringify({ workflow }), {
+    return new Response(JSON.stringify({ workflow: stripLegacyCadence(workflow) }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e) {

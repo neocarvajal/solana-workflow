@@ -1,14 +1,75 @@
-import React, { useState, useEffect } from "react";
-import { X, Trash2, Loader2, Send, AlertTriangle, Landmark } from "lucide-react";
+import React, { useState, useEffect, useRef } from "react";
+import {
+  X, Trash2, Loader2, Send, AlertTriangle, Landmark,
+  ChevronDown, ExternalLink, ShieldCheck, CheckCircle2,
+} from "lucide-react";
 import { toast } from "sonner";
+import { useWallet } from "@solana/wallet-adapter-react";
 import type { FlowNode } from "@/lib/workflow";
-import { sendAlert } from "@/lib/alerts";
+import {
+  ALERT_PROVIDERS,
+  getAlertProvider,
+  isAlertProvider,
+  isValidAlertFrom,
+} from "@/lib/alertProviders";
+import {
+  alertChannelLabel,
+  fetchAlertChannelHealth,
+  isValidAlertEmail,
+  sendAlert,
+} from "@/lib/alerts";
+import { useVaultReady } from "@/lib/useVaultReady";
+import { getWorkflowId } from "@/lib/workflowStore";
+import {
+  assetToBaseUnits,
+  baseUnitsToAmount,
+  findVaultAssetByMint,
+  isAssetSupportedOnCluster,
+  VAULT_ASSETS,
+  VAULT_ASSET_LIST,
+  type VaultAssetSymbol,
+} from "@/lib/vaultTokens";
+import { useCluster } from "@/lib/network";
+import {
+  depositVaultSol,
+  depositVaultSpl,
+  fetchVaultSnapshot,
+  initializeVaultPolicy,
+  lamportsToSol,
+  setVaultPaused,
+  updateVaultPolicy,
+  vaultScopeId,
+  withdrawVaultSol,
+  withdrawVaultSpl,
+  type VaultPolicy,
+  type VaultSnapshot,
+  type VaultWallet,
+} from "@/lib/vault";
+import { PublicKey } from "@solana/web3.js";
+import { notifyTxSuccess } from "@/lib/tx-toast";
+import { solscanUrl } from "@/lib/solana";
+import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from "./AlertMessageEditor";
+import {
+  getExecutionFrequency,
+  getExecutionMode,
+  getFlowNodes,
+  subscribeExecutionFrequency,
+  subscribeExecutionMode,
+} from "@/lib/workflowStore";
+import {
+  executionModeLabel,
+  scheduleLabel,
+  type ExecutionMode,
+  type ScheduleFrequency,
+} from "@/lib/schedule";
+import NodeVaultSection from "./NodeVaultSection";
+import SwapVaultSetup from "./SwapVaultSetup";
 
 /* ── Per-module field definitions ────────────────────────────── */
 interface FieldDef {
   key: string;
   label: string;
-  type: "text" | "number" | "select" | "textarea" | "toggle";
+  type: "text" | "email" | "number" | "select" | "textarea" | "toggle";
   placeholder?: string;
   description?: string;
   options?: { value: string; label: string }[];
@@ -17,6 +78,19 @@ interface FieldDef {
   /** Parse the textarea value as JSON instead of plain text. */
   json?: boolean;
 }
+
+type ProviderStatus = {
+  provider: string;
+  fromEmail: string;
+  configured: boolean;
+  updatedAt: string | null;
+};
+
+type TelegramStatus = {
+  chatId: string;
+  configured: boolean;
+  updatedAt: string | null;
+};
 
 const MODULE_FIELDS: Record<string, FieldDef[]> = {
   /* ── Triggers ──────────────────────────── */
@@ -51,16 +125,6 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       placeholder: "e.g. 5",
       description: "Fires when the absolute 24h price change is at least this percentage, up or down",
     },
-    {
-      key: "interval", label: "Check interval", type: "select", description: "How often to check the price. Match the global execution frequency when publishing on-chain.",
-      options: [
-        { value: "30s", label: "Every 30 seconds" },
-        { value: "1m", label: "Every minute" },
-        { value: "2m", label: "Every 2 minutes" },
-        { value: "5m", label: "Every 5 minutes" },
-        { value: "15m", label: "Every 15 minutes" },
-      ]
-    },
   ],
 
   dexscreener_pair: [
@@ -92,22 +156,33 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     { key: "value", label: "Threshold", type: "number", placeholder: "0" },
   ],
 
-  schedule: [
+  raydium_pool: [
+    { key: "poolId", label: "Pool ID (Raydium)", type: "text", placeholder: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2", description: "ID del pool en Raydium. Si no lo sabes, usa mintA + mintB." },
+    { key: "mintA", label: "Mint A (opcional)", type: "text", placeholder: "So11111111111111111111111111111111111111112", description: "Se usa solo si no hay Pool ID." },
+    { key: "mintB", label: "Mint B (opcional)", type: "text", placeholder: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", description: "Se usa solo si no hay Pool ID." },
     {
-      key: "every", label: "Run Every", type: "select", description: "How often the workflow runs. Match the global execution frequency when publishing on-chain.",
+      key: "metric", label: "Métrica", type: "select",
       options: [
-        { value: "30s", label: "Every 30 seconds" },
-        { value: "1m", label: "Every minute" },
-        { value: "2m", label: "Every 2 minutes" },
-        { value: "5m", label: "Every 5 minutes" },
-        { value: "15m", label: "Every 15 minutes" },
-        { value: "30m", label: "Every 30 minutes" },
-        { value: "1h", label: "Every hour" },
-        { value: "6h", label: "Every 6 hours" },
-        { value: "24h", label: "Every day" },
+        { value: "price", label: "Precio del pool" },
+        { value: "tvl", label: "Liquidez (TVL)" },
+        { value: "volume24h", label: "Volumen 24h" },
+        { value: "fee24h", label: "Fees 24h" },
+        { value: "apr", label: "APR 24h" },
       ]
     },
+    {
+      key: "condition", label: "Condición", type: "select",
+      options: [
+        { value: "below", label: "Por debajo de" },
+        { value: "above", label: "Por encima de" },
+        { value: "price", label: "En cada comprobación" },
+      ]
+    },
+    { key: "value", label: "Umbral", type: "number", placeholder: "0" },
   ],
+
+  // Cadence is global (bottom toolbar). No per-node frequency fields.
+  schedule: [],
 
   webhook: [
     { key: "path", label: "Webhook Path", type: "text", placeholder: "/solana-event" },
@@ -152,58 +227,54 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     },
     {
       key: "title", label: "Título", type: "text",
+      // Telegram's sendMessage only accepts a text body, so a title makes no
+      // sense there. Keep it for channels that render a separate heading.
+      showWhen: { key: "channel", equals: ["app", "email", "discord", "whatsapp"] },
       placeholder: "Alerta de precio",
       description: "Asunto del email o título de la notificación (opcional)",
     },
-    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Current {{asset}} price: {{price}}", description: "Contenido de la alerta. Variables: {{price}}, {{asset}}, {{condition}}, {{value}}, {{timestamp}}. Si no usas {{price}}, se añade el precio del trigger al final." },
+    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Precio actual de {{asset}}: {{price}}", description: "Inserta variables compatibles con los nodos anteriores. Las variables no disponibles se limpian automáticamente al enviar." },
     {
-      key: "email", label: "Email destinatario", type: "text",
+      key: "email", label: "Email destinatario", type: "email",
       showWhen: { key: "channel", equals: "email" },
       placeholder: "tu@email.com",
-      description: "Vacío = usar el email configurado en Ajustes",
-    },
-    {
-      key: "chatId", label: "Telegram Chat ID", type: "text",
-      showWhen: { key: "channel", equals: "telegram" },
-      placeholder: "123456789",
-      description: "Vacío = usar el Chat ID de Ajustes o el secreto TELEGRAM_CHAT_ID",
+      description: "Debe ser válido. Configura el destinatario en este nodo.",
     },
     {
       key: "webhookUrl", label: "Discord Webhook URL", type: "text",
       showWhen: { key: "channel", equals: "discord" },
       placeholder: "https://discord.com/api/webhooks/…",
-      description: "Recomendado configurarlo en Ajustes para no guardarlo dentro del workflow",
+      description: "Pégalo en este nodo; no se guarda en ajustes globales.",
     },
     {
       key: "phone", label: "WhatsApp", type: "text",
       showWhen: { key: "channel", equals: "whatsapp" },
       placeholder: "+5215512345678",
-      description: "Número con código de país. Vacío = usar Ajustes o el secreto WHATSAPP_TO",
+      description: "Número con código de país configurado en este nodo.",
     },
   ],
 
   swap: [
     {
-      key: "from", label: "From Token", type: "select", description: "Token to swap from",
+      key: "from", label: "Token de origen", type: "select", description: "Token a depositar/vender desde la bóveda",
       options: [
-        { value: "SOL", label: "SOL" },
         { value: "USDC", label: "USDC" },
+        { value: "SOL", label: "SOL" },
         { value: "BONK", label: "BONK" },
         { value: "JUP", label: "JUP" },
-        { value: "RAY", label: "RAY" },
       ]
     },
     {
-      key: "to", label: "To Token", type: "select", description: "Token to swap into",
+      key: "to", label: "Token de destino", type: "select", description: "Token objetivo del swap (referencia DCA)",
       options: [
-        { value: "USDC", label: "USDC" },
         { value: "SOL", label: "SOL" },
+        { value: "USDC", label: "USDC" },
         { value: "BONK", label: "BONK" },
         { value: "JUP", label: "JUP" },
       ]
     },
-    { key: "amount", label: "Amount", type: "number", placeholder: "1", description: "Amount of the source token to swap" },
-    { key: "slippage", label: "Max Slippage %", type: "number", placeholder: "1", description: "Maximum slippage tolerance" },
+    { key: "amount", label: "Monto", type: "number", placeholder: "1", description: "Monto del token de origen por ejecución" },
+    { key: "slippage", label: "Slippage máximo (%)", type: "number", placeholder: "1", description: "Slippage máximo (referencia para swap)" },
   ],
 
   http_request: [
@@ -235,7 +306,60 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       ]
     },
   ],
+
+  raydium_lookup: [
+    { key: "poolId", label: "Pool ID (Raydium)", type: "text", placeholder: "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2", description: "ID del pool a consultar (se registra en los logs)." },
+    { key: "mintA", label: "Mint A (opcional)", type: "text", placeholder: "So11111111111111111111111111111111111111112" },
+    { key: "mintB", label: "Mint B (opcional)", type: "text", placeholder: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" },
+  ],
+
+  clmm_position: [
+    { key: "positionId", label: "Position ID", type: "text", placeholder: "ID de la posición CLMM", description: "Cuenta de la posición en Raydium CLMM." },
+    {
+      key: "metric", label: "Métrica", type: "select",
+      options: [
+        { value: "unclaimedUsd", label: "Fees/rewards sin reclamar (USD)" },
+        { value: "usdValue", label: "Valor de la posición (USD)" },
+      ]
+    },
+    {
+      key: "condition", label: "Condición", type: "select",
+      options: [
+        { value: "above", label: "Por encima de" },
+        { value: "below", label: "Por debajo de" },
+      ]
+    },
+    { key: "value", label: "Umbral", type: "number", placeholder: "0" },
+  ],
+
+  harvest_rewards: [
+    { key: "positionId", label: "Position ID", type: "text", placeholder: "ID de la posición CLMM", description: "El keeper detecta los fees/rewards y deja el enlace para firmar la cosecha." },
+  ],
 };
+
+/* ── Swap provider cards ─────────────────────────────────────── */
+const SWAP_PROVIDERS = [
+  { id: "auto", label: "Automático", short: "A", accent: "#22D3EE", networks: "Según la red" },
+  { id: "jupiter", label: "Jupiter", short: "J", accent: "#19FB9B", networks: "Mainnet" },
+  { id: "raydium", label: "Raydium", short: "R", accent: "#7C5CFF", networks: "Mainnet + Devnet" },
+] as const;
+
+function swapProviderHint(provider: string, cluster: string): string {
+  const mainnet = cluster === "mainnet-beta";
+  if (provider === "jupiter") {
+    return mainnet
+      ? "Jupiter cotiza y ejecuta en mainnet. Ideal para pares con mucha liquidez."
+      : "Jupiter solo opera en mainnet. En esta red el swap se simula para no romper el flujo.";
+  }
+  if (provider === "raydium") {
+    return mainnet
+      ? "Raydium cotiza y ejecuta en mainnet. Si el par no tiene ruta, el swap se marca como simulado."
+      : "Raydium opera en devnet. Si no hay pool/ruta para el par, el swap se simula.";
+  }
+  return mainnet
+    ? "Automático usa Jupiter en mainnet."
+    : "Automático usa Raydium en devnet. Si no hay ruta/liquidez, el swap se simula.";
+}
 
 /* ── Component ───────────────────────────────────────────────── */
 const NodeSettingsModal: React.FC<{
@@ -245,12 +369,20 @@ const NodeSettingsModal: React.FC<{
   onDelete?: (id: string) => void;
   vaultRequired?: boolean;
 }> = ({ node, onSave, onClose, onDelete, vaultRequired = false }) => {
+  const vaultReady = useVaultReady();
+  const { publicKey } = useWallet();
+  const ownerWallet = publicKey?.toBase58() || "";
+  const cluster = useCluster();
 
   const mergeParams = (nodeParams: any) => {
     const defaults = node.module.defaultParams || {};
     const incoming = nodeParams || {};
 
     let merged = { ...defaults, ...incoming };
+
+    // Legacy cadence params are no longer editable: the global selector wins.
+    delete merged.interval;
+    delete merged.every;
 
     if (merged.fromAsset) {
       merged.asset = merged.fromAsset;
@@ -266,15 +398,151 @@ const NodeSettingsModal: React.FC<{
   const [params, setParams] = useState<Record<string, any>>(() =>
     mergeParams(node.params)
   );
+  const [globalFrequency, setGlobalFrequency] = useState<ScheduleFrequency>(() =>
+    getExecutionFrequency(),
+  );
+  const [globalMode, setGlobalMode] = useState<ExecutionMode>(() =>
+    getExecutionMode(),
+  );
   const [testingAlert, setTestingAlert] = useState(false);
+  const [channelHealth, setChannelHealth] = useState<Record<string, unknown> | null>(null);
+  const [emailProvider, setEmailProvider] = useState("resend");
+  const [emailApiKey, setEmailApiKey] = useState("");
+  const [emailFrom, setEmailFrom] = useState("");
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null);
+  const [savingProvider, setSavingProvider] = useState(false);
+  const [telegramStatus, setTelegramStatus] = useState<TelegramStatus | null>(null);
+  const [telegramToken, setTelegramToken] = useState("");
+  const [savingTelegram, setSavingTelegram] = useState(false);
+  const [savePhase, setSavePhase] = useState<"idle" | "saved">("idle");
+  const saveCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const nodeId = String(params.nodeKey || "").trim();
+  const providerDef = getAlertProvider(emailProvider);
+  const isAlertNode = node.module.type === "send_alert";
+  const availableAlertVariables = React.useMemo<AlertVariable[]>(() => {
+    if (!isAlertNode) return ALERT_MESSAGE_VARIABLES;
+    const nodes = getFlowNodes();
+    const idx = nodes.findIndex((n) => n.id === node.id);
+    const before = idx >= 0 ? nodes.slice(0, idx) : nodes;
+    const trigger = before.find((n) => n.module.kind === "trigger");
+    const hasPriceTrigger =
+      trigger?.module.type === "price_monitor" ||
+      trigger?.module.type === "dexscreener_pair" ||
+      trigger?.module.type === "raydium_pool";
+    const hasTxStep = before.some((n) => n.module.type === "send_transaction" || n.module.type === "swap");
+    return ALERT_MESSAGE_VARIABLES.filter((v) => {
+      if (v.group === "tx") return hasTxStep;
+      if (v.group === "trigger") return hasPriceTrigger;
+      return true; // general
+    });
+  }, [isAlertNode, node.id]);
+
+  useEffect(() => {
+    return () => {
+      if (saveCloseTimer.current) clearTimeout(saveCloseTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubscribeFrequency = subscribeExecutionFrequency(setGlobalFrequency);
+    const unsubscribeMode = subscribeExecutionMode(setGlobalMode);
+    return () => {
+      unsubscribeFrequency();
+      unsubscribeMode();
+    };
+  }, []);
 
   useEffect(() => {
     const cleanParams = mergeParams(node.params);
     setParams(cleanParams);
   }, [node.id, JSON.stringify(node.params)]);
 
+  useEffect(() => {
+    if (!isAlertNode || nodeId) return;
+    const key =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `alert-${Date.now()}`;
+    setParams((prev) => ({ ...prev, nodeKey: key }));
+  }, [isAlertNode, nodeId]);
+
+  useEffect(() => {
+    if (node.module.type !== "send_transaction" && node.module.type !== "swap") return;
+    const current = String(params.vaultNodeKey || "").trim();
+    if (current) return;
+    const key =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${node.module.type}-${Date.now()}`;
+    setParams((prev) => ({ ...prev, vaultNodeKey: key }));
+  }, [node.module.type, node.id, params.vaultNodeKey]);
+
+  useEffect(() => {
+    if (!isAlertNode) return;
+    setEmailProvider(isAlertProvider(params.provider) ? params.provider : "resend");
+    setEmailFrom(String(params.fromEmail || ""));
+  }, [isAlertNode, node.id, params.provider, params.fromEmail]);
+
+  useEffect(() => {
+    if (!isAlertNode || !ownerWallet || !nodeId) return;
+    let active = true;
+    setProviderStatus(null);
+    fetch(`/api/alert-provider?ownerWallet=${encodeURIComponent(ownerWallet)}&nodeId=${encodeURIComponent(nodeId)}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: ProviderStatus | null) => {
+        if (!active || !data) return;
+        setProviderStatus(data);
+        if (data.configured) {
+          setEmailProvider(isAlertProvider(data.provider) ? data.provider : "resend");
+          setEmailFrom(data.fromEmail || "");
+        }
+      })
+      .catch(() => { });
+    return () => {
+      active = false;
+    };
+  }, [isAlertNode, ownerWallet, nodeId]);
+
+  useEffect(() => {
+    if (!isAlertNode || !ownerWallet || !nodeId) return;
+    let active = true;
+    setTelegramStatus(null);
+    fetch(`/api/alert-telegram?ownerWallet=${encodeURIComponent(ownerWallet)}&nodeId=${encodeURIComponent(nodeId)}`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data: TelegramStatus | null) => {
+        if (!active || !data) return;
+        setTelegramStatus(data);
+        if (data.chatId) {
+          setParams((prev) => ({ ...prev, chatId: data.chatId }));
+        }
+      })
+      .catch(() => { });
+    return () => {
+      active = false;
+    };
+  }, [isAlertNode, ownerWallet, nodeId]);
+
+  useEffect(() => {
+    if (!ownerWallet || !nodeId) {
+      setChannelHealth(null);
+      return;
+    }
+    let active = true;
+    fetchAlertChannelHealth(ownerWallet, nodeId).then((health) => {
+      if (active) setChannelHealth(health);
+    });
+    return () => {
+      active = false;
+    };
+  }, [ownerWallet, nodeId]);
+
   const fields = MODULE_FIELDS[node.module.type] ?? [];
   const visibleFields = fields.filter((field) => {
+    // En swap, origen/destino/monto viven en el panel de depósito unificado.
+    if (node.module.type === "swap" && ["from", "to", "amount"].includes(field.key)) {
+      return false;
+    }
     if (!field.showWhen) return true;
     const current = params[field.showWhen.key];
     return Array.isArray(field.showWhen.equals)
@@ -286,19 +554,141 @@ const NodeSettingsModal: React.FC<{
     setParams((prev) => ({ ...prev, [key]: value }));
   };
 
+  const handleSaveProvider = async () => {
+    if (!ownerWallet) {
+      toast.error("Conecta tu wallet para guardar el proveedor de email.");
+      return;
+    }
+    if (!nodeId) {
+      toast.error("Guarda el nodo antes de configurar el proveedor de email.");
+      return;
+    }
+    if (!isAlertProvider(emailProvider)) {
+      toast.error("Selecciona un proveedor de email.");
+      return;
+    }
+    if (!isValidAlertFrom(emailFrom)) {
+      toast.error("Introduce un remitente válido.");
+      return;
+    }
+    const key = emailApiKey.trim();
+    const keepsExistingKey =
+      providerStatus?.configured && emailProvider === providerStatus.provider;
+    if (key.length < 8 && !keepsExistingKey) {
+      toast.error("Introduce una API key válida para este proveedor.");
+      return;
+    }
+
+    setSavingProvider(true);
+    try {
+      const response = await fetch("/api/alert-provider", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ownerWallet,
+          nodeId,
+          provider: emailProvider,
+          apiKey: key,
+          fromEmail: emailFrom.trim(),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "No se pudo guardar");
+      setProviderStatus(data);
+      setEmailApiKey("");
+      setParams((prev) => ({
+        ...prev,
+        nodeKey: nodeId,
+        provider: data.provider,
+        fromEmail: data.fromEmail,
+      }));
+      setChannelHealth(await fetchAlertChannelHealth(ownerWallet, nodeId));
+      toast.success(`${providerDef.label} guardado en este nodo. La alerta ya puede usar Email.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "No se pudo guardar el proveedor.");
+    } finally {
+      setSavingProvider(false);
+    }
+  };
+
+  const handleSaveTelegram = async () => {
+    if (!ownerWallet) {
+      toast.error("Conecta tu wallet para guardar Telegram en el nodo.");
+      return;
+    }
+    if (!nodeId) {
+      toast.error("Guarda el nodo antes de configurar Telegram.");
+      return;
+    }
+    const chatId = String(params.chatId || "").trim();
+    if (!chatId || !/^@?[A-Za-z0-9_-]+$/.test(chatId)) {
+      toast.error("Introduce un Chat ID válido.");
+      return;
+    }
+    const token = telegramToken.trim();
+    if (token.length < 10 && !telegramStatus?.configured) {
+      toast.error("Introduce el token del bot de Telegram.");
+      return;
+    }
+
+    setSavingTelegram(true);
+    try {
+      const response = await fetch("/api/alert-telegram", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ownerWallet, nodeId, botToken: token, chatId }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "No se pudo guardar");
+      setTelegramStatus(data);
+      setTelegramToken("");
+      setParams((prev) => ({ ...prev, nodeKey: nodeId, chatId: data.chatId }));
+      setChannelHealth(await fetchAlertChannelHealth(ownerWallet, nodeId));
+      toast.success("Telegram guardado en este nodo. La alerta ya puede usar Telegram.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "No se pudo guardar Telegram.");
+    } finally {
+      setSavingTelegram(false);
+    }
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (savePhase === "saved") return;
     const finalParams = mergeParams(params);
-    console.log("Saving node with final params:", finalParams);
-    onSave({ ...node, params: finalParams });
+    if (isAlertNode) {
+      finalParams.nodeKey = nodeId || finalParams.nodeKey;
+      finalParams.provider = isAlertProvider(emailProvider) ? emailProvider : "resend";
+      finalParams.fromEmail = emailFrom.trim();
+      if (params.channel === "telegram") {
+        finalParams.title = "";
+      }
+    }
+
+    // Keep the dialog open just long enough to acknowledge the save, then let
+    // the canvas close it and pulse the edited node.
+    setSavePhase("saved");
+    toast.success(`Cambios guardados en ${node.module.name}.`);
+    saveCloseTimer.current = setTimeout(() => {
+      saveCloseTimer.current = null;
+      onSave({ ...node, params: finalParams });
+    }, 780);
   };
 
   const handleTestAlert = async () => {
+    if (params.channel === "email" && !isValidAlertEmail(params.email)) {
+      toast.error("Introduce un email válido en el nodo.");
+      return;
+    }
+    if (params.channel === "telegram" && !String(params.chatId || "").trim()) {
+      toast.error("Introduce el Chat ID de Telegram en el nodo.");
+      return;
+    }
     setTestingAlert(true);
     try {
       const result = await sendAlert({
         channel: params.channel,
-        title: params.title || "Prueba de alerta",
+        title: params.channel === "telegram" ? undefined : params.title || "Prueba de alerta",
         message:
           params.message ||
           "Esta es una alerta de prueba enviada desde Solana Workflow.",
@@ -306,6 +696,8 @@ const NodeSettingsModal: React.FC<{
         chatId: params.chatId,
         webhookUrl: params.webhookUrl,
         phone: params.phone,
+        ownerWallet,
+        nodeId,
       });
       if (result.ok) {
         toast.success(result.message);
@@ -322,10 +714,9 @@ const NodeSettingsModal: React.FC<{
   return (
     <div
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-      onClick={onClose}
     >
       <div
-        className="flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-2xl sm:max-h-[85vh]"
+        className="relative flex max-h-[92dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-2xl sm:max-h-[85vh]"
         onClick={(e) => e.stopPropagation()}
         style={{ animation: "fadeIn 0.2s ease-out" }}
         role="dialog"
@@ -357,26 +748,32 @@ const NodeSettingsModal: React.FC<{
         </div>
 
         {vaultRequired && (
-          <div className="mx-4 mt-3 flex items-start gap-2 rounded-xl border border-amber-600 bg-amber-950 p-3 text-xs text-amber-100 shadow-sm">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+          <div className="mx-4 mt-3 flex items-start gap-2 rounded-xl border border-amber-500/50 bg-amber-500/10 p-3 text-xs text-amber-900 shadow-sm dark:border-amber-500/30 dark:text-amber-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
             <div className="min-w-0 flex-1">
-              <p className="font-medium text-amber-50">Configura la bóveda antes de publicar</p>
-              <p className="mt-0.5 text-amber-200">
-                Este workflow mueve fondos en la ejecución on-chain. Crea la bóveda y ajusta el destino y los límites en el panel. La simulación del canvas no usa esos fondos.
+              <p className="font-medium text-amber-900 dark:text-amber-100">
+                {vaultReady
+                  ? "Configura la bóveda para este workflow"
+                  : "Publica el workflow antes de configurar la bóveda"}
+              </p>
+              <p className="mt-0.5">
+                {vaultReady
+                  ? "Este workflow mueve fondos en la ejecución on-chain. Crea la bóveda y ajusta el destino y los límites en el panel. La simulación del canvas no usa esos fondos."
+                  : "Publica el workflow on-chain para fijar su identificador; así la bóveda no quedará inaccesible. Después ajusta el destino y los límites en el panel."}
               </p>
               <button
                 type="button"
                 onClick={() => {
                   onClose();
                   window.setTimeout(
-                    () => window.dispatchEvent(new Event("open-vault")),
+                    () => window.dispatchEvent(new Event(vaultReady ? "open-vault" : "publish-workflow")),
                     80,
                   );
                 }}
-                className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-amber-400/70 bg-amber-900 px-2 py-1 font-medium text-amber-50 transition-colors hover:bg-amber-800"
+                className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-600/50 px-3 py-1.5 font-medium text-amber-900 transition-colors hover:bg-amber-500/15 dark:border-amber-400/50 dark:text-amber-100 dark:hover:bg-amber-400/10"
               >
                 <Landmark className="h-3.5 w-3.5" />
-                Abrir bóveda y límites
+                {vaultReady ? "Abrir bóveda y límites" : "Publicar on-chain"}
               </button>
             </div>
           </div>
@@ -386,9 +783,23 @@ const NodeSettingsModal: React.FC<{
           onSubmit={handleSubmit}
           className="flex-1 overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:p-5"
         >
+          <section className="mb-4 rounded-xl border border-sky-500/25 bg-sky-500/5 p-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Ejecución global
+            </p>
+            <p className="mt-1 text-xs text-foreground">
+              Frecuencia: <span className="font-medium">{scheduleLabel(globalFrequency)}</span>
+              {" · "}Modo: <span className="font-medium">{executionModeLabel(globalMode)}</span>
+            </p>
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              Se aplica a todos los nodos. Cámbialo en el modal de ejecución de la barra inferior;
+              los disparadores ya no tienen un intervalo propio.
+            </p>
+          </section>
+
           {visibleFields.length === 0 ? (
             <div className="text-sm text-muted-foreground text-center py-8">
-              This module has no configurable parameters.
+              Este nodo no tiene parámetros propios: usa la frecuencia y el modo globales.
             </div>
           ) : (
             <div className="space-y-5">
@@ -417,6 +828,14 @@ const NodeSettingsModal: React.FC<{
                         </option>
                       ))}
                     </select>
+                  ) : field.type === "textarea" && isAlertNode && field.key === "message" ? (
+                    <AlertMessageEditor
+                      id={`field-${field.key}`}
+                      value={String(params[field.key] ?? "")}
+                      onChange={(next) => handleChange(field.key, next)}
+                      placeholder={field.placeholder}
+                      availableVariables={availableAlertVariables}
+                    />
                   ) : field.type === "textarea" ? (
                     <textarea
                       id={`field-${field.key}`}
@@ -485,8 +904,274 @@ const NodeSettingsModal: React.FC<{
             </p>
           )}
 
+          {node.module.type === "swap" && (
+            <section className="mt-5 rounded-xl border border-border/40 bg-muted/20 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Proveedor de swap
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Elige con qué servicio opera este nodo. Se guarda en el nodo, así que puedes tener
+                    distintos proveedores por workflow.
+                  </p>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/10 px-2 py-1 text-[10px] font-medium text-primary">
+                  {cluster === "mainnet-beta" ? "Mainnet" : cluster === "devnet" ? "Devnet" : "Testnet"}
+                </span>
+              </div>
+
+              <div className="mt-3 grid grid-cols-3 gap-2">
+                {SWAP_PROVIDERS.map((provider) => {
+                  const selected = String(params.provider || "auto") === provider.id;
+                  return (
+                    <button
+                      key={provider.id}
+                      type="button"
+                      onClick={() => handleChange("provider", provider.id)}
+                      aria-pressed={selected}
+                      className={`flex flex-col items-center gap-1 rounded-lg border-2 px-2 py-2.5 text-center transition-all ${
+                        selected ? "bg-background shadow-sm" : "border-border/40 bg-background/40 hover:border-border"
+                      }`}
+                      style={selected ? { borderColor: provider.accent } : undefined}
+                    >
+                      <span
+                        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-bold text-black"
+                        style={{ backgroundColor: provider.accent }}
+                      >
+                        {provider.short}
+                      </span>
+                      <span className="text-xs font-semibold text-foreground">{provider.label}</span>
+                      <span className="text-[10px] leading-tight text-muted-foreground">{provider.networks}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="mt-2 rounded-lg border border-border/40 bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+                {swapProviderHint(String(params.provider || "auto"), cluster)}
+              </p>
+            </section>
+          )}
+
+          {node.module.type === "send_alert" && params.channel === "email" && (
+            <section className="mt-5 space-y-3 rounded-xl border border-border/40 bg-muted/20 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Proveedor de email de este nodo
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    La API key se guarda cifrada y solo pertenece a esta alerta.
+                  </p>
+                </div>
+                {providerStatus?.configured && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" />
+                    Guardado
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <label htmlFor="alert-provider" className="mb-1.5 block text-xs font-medium text-foreground">
+                  Servicio
+                </label>
+                <div className="relative w-full">
+                  <select
+                    id="alert-provider"
+                    value={emailProvider}
+                    onChange={(event) => setEmailProvider(event.target.value)}
+                    className="w-full cursor-pointer appearance-none rounded-lg border border-border/40 bg-background/70 px-3 py-3 pr-10 text-base focus:outline-none focus:ring-2 focus:ring-primary/50 sm:py-2.5 sm:text-sm"
+                  >
+                    {ALERT_PROVIDERS.map((provider) => (
+                      <option key={provider.id} value={provider.id}>
+                        {provider.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-muted-foreground" />
+                </div>
+                <a
+                  href={providerDef.website}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                >
+                  Visitar sitio oficial de {providerDef.label}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+
+              <div>
+                <label htmlFor="alert-api-key" className="mb-1.5 block text-xs font-medium text-foreground">
+                  {providerDef.keyLabel}
+                </label>
+                <input
+                  id="alert-api-key"
+                  type="password"
+                  value={emailApiKey}
+                  onChange={(event) => setEmailApiKey(event.target.value)}
+                  placeholder={providerDef.keyPlaceholder}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full rounded-lg border border-border/40 bg-background/70 px-3 py-3 font-mono text-base focus:outline-none focus:ring-2 focus:ring-primary/50 sm:py-2.5 sm:text-sm"
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  {providerStatus?.configured
+                    ? emailProvider === providerStatus.provider
+                      ? "Ya hay una key guardada. Déjalo vacío para conservarla o introduce otra para reemplazarla."
+                      : "Este proveedor necesita su propia key. Pégala antes de guardar."
+                    : "Nunca se muestra ni se guarda en el navegador."}
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="alert-from-email" className="mb-1.5 block text-xs font-medium text-foreground">
+                  Remitente
+                </label>
+                <input
+                  id="alert-from-email"
+                  type="text"
+                  value={emailFrom}
+                  onChange={(event) => setEmailFrom(event.target.value)}
+                  placeholder="Solana Workflow <alerts@tu-dominio.com>"
+                  className="w-full rounded-lg border border-border/40 bg-background/70 px-3 py-3 text-base focus:outline-none focus:ring-2 focus:ring-primary/50 sm:py-2.5 sm:text-sm"
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">{providerDef.fromHint}</p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSaveProvider}
+                disabled={savingProvider}
+                className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15 disabled:opacity-60"
+              >
+                {savingProvider && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {savingProvider ? "Guardando…" : "Guardar proveedor de email en este nodo"}
+              </button>
+            </section>
+          )}
+
+          {node.module.type === "send_alert" && params.channel === "telegram" && (
+            <section className="mt-5 space-y-3 rounded-xl border border-border/40 bg-muted/20 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Bot de Telegram de este nodo
+                  </p>
+                  <p className="mt-1 text-[11px] text-muted-foreground">
+                    Necesitas un bot propio. Su token se guarda cifrado y solo pertenece a esta alerta.
+                  </p>
+                </div>
+                {telegramStatus?.configured && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-1 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <ShieldCheck className="h-3 w-3" />
+                    Guardado
+                  </span>
+                )}
+              </div>
+
+              <a
+                href="https://t.me/BotFather"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+              >
+                Crear bot con BotFather
+                <ExternalLink className="h-3 w-3" />
+              </a>
+
+              <div>
+                <label htmlFor="alert-telegram-token" className="mb-1.5 block text-xs font-medium text-foreground">
+                  Token del bot
+                </label>
+                <input
+                  id="alert-telegram-token"
+                  type="password"
+                  value={telegramToken}
+                  onChange={(event) => setTelegramToken(event.target.value)}
+                  placeholder="123456789:AA..."
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="w-full rounded-lg border border-border/40 bg-background/70 px-3 py-3 font-mono text-base focus:outline-none focus:ring-2 focus:ring-primary/50 sm:py-2.5 sm:text-sm"
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  {telegramStatus?.configured
+                    ? "Ya hay un token guardado. Déjalo vacío para conservarlo o pega otro para reemplazarlo."
+                    : "Nunca se muestra ni se guarda en el navegador."}
+                </p>
+              </div>
+
+              <div>
+                <label htmlFor="alert-telegram-chat" className="mb-1.5 block text-xs font-medium text-foreground">
+                  Chat ID
+                </label>
+                <input
+                  id="alert-telegram-chat"
+                  type="text"
+                  value={params.chatId || ""}
+                  onChange={(event) => handleChange("chatId", event.target.value)}
+                  placeholder="123456789 o @tu_canal"
+                  className="w-full rounded-lg border border-border/40 bg-background/70 px-3 py-3 text-base focus:outline-none focus:ring-2 focus:ring-primary/50 sm:py-2.5 sm:text-sm"
+                />
+                <p className="mt-1 text-[10px] text-muted-foreground">
+                  Envía /start a tu bot y usa tu ID de usuario (por ejemplo desde @userinfobot), no el ID del bot. Para un canal usa @su_usuario.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSaveTelegram}
+                disabled={savingTelegram}
+                className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/15 disabled:opacity-60"
+              >
+                {savingTelegram && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {savingTelegram ? "Guardando…" : "Guardar Telegram en este nodo"}
+              </button>
+            </section>
+          )}
+
+          {node.module.type === "swap" ? (
+            <SwapVaultSetup
+              nodeKey={String(params.vaultNodeKey || "").trim()}
+              from={String(params.from || "USDC")}
+              to={String(params.to || "SOL")}
+              amount={params.amount}
+              onSaved={(next) =>
+                onSave({ ...node, params: mergeParams({ ...params, ...next }) })
+              }
+            />
+          ) : node.module.type === "send_transaction" ? (
+            <NodeVaultSection
+              nodeType="send_transaction"
+              nodeKey={String(params.vaultNodeKey || "").trim()}
+              ownerWallet={ownerWallet}
+              destination={String(params.to || "").trim()}
+              transferAsset={String(params.asset || "USDC")}
+              amountHint={params.amount}
+            />
+          ) : null}
+
           {node.module.type === "send_alert" && (
             <>
+              {params.channel && params.channel !== "app" && channelHealth && (
+                <div
+                  className={`mt-4 rounded-lg border px-3 py-2 text-xs ${
+                    Boolean(channelHealth[String(params.channel)])
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                  }`}
+                >
+                  <p>
+                    {Boolean(channelHealth[String(params.channel)])
+                      ? `${alertChannelLabel(params.channel)} listo para enviar.`
+                      : params.channel === "email"
+                        ? "Configura el proveedor de email en este nodo antes de enviar alertas."
+                        : `Configura ${alertChannelLabel(params.channel)} en este nodo antes de enviar alertas.`}
+                  </p>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={handleTestAlert}
@@ -534,6 +1219,34 @@ const NodeSettingsModal: React.FC<{
             </button>
           </div>
         </form>
+
+        {savePhase === "saved" && (
+          <div
+            className="absolute inset-0 z-30 flex animate-fade-in flex-col items-center justify-center gap-2 bg-card/95 px-6 text-center backdrop-blur-sm"
+            role="status"
+            aria-live="polite"
+          >
+            <div className="relative mb-1 flex h-16 w-16 items-center justify-center">
+              <span className="absolute inset-0 animate-ping rounded-full bg-emerald-500/20" />
+              <span
+                className="relative flex h-14 w-14 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg"
+                style={{ animation: "savePop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1)" }}
+              >
+                <CheckCircle2 className="h-8 w-8" />
+              </span>
+            </div>
+            <p className="text-base font-semibold text-foreground">Cambios guardados</p>
+            <p className="text-xs text-muted-foreground">
+              {node.module.name} · actualizando el workflow…
+            </p>
+            <div className="mt-2 h-1 w-32 overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-gradient-purple-cyan"
+                style={{ animation: "saveProgress 0.78s linear forwards" }}
+              />
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

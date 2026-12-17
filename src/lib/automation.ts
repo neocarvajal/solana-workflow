@@ -1,5 +1,11 @@
 import { supabase } from "@/integrations/supabase/client";
-import { normalizeExecutionMode, scheduleToSeconds } from "@/lib/schedule";
+import {
+  isOneOffExpired,
+  isOneOffSchedule,
+  nextRunForSchedule,
+  normalizeExecutionMode,
+  scheduleToSeconds,
+} from "@/lib/schedule";
 import type { Workflow } from "@/lib/workflow";
 import type { OnchainEntry } from "@/lib/solana";
 import { rememberSavedWorkflow, type SavedWorkflow } from "@/lib/workflowStore";
@@ -57,9 +63,25 @@ export async function fetchAutomationRows(
 
 export function indexAutomation(rows: WorkflowAutomationRow[]): AutomationIndex {
   const map: AutomationIndex = {};
+  const recency = (row: WorkflowAutomationRow) => {
+    const value = row.updated_at || row.created_at;
+    const time = value ? new Date(value).getTime() : 0;
+    return Number.isFinite(time) ? time : 0;
+  };
+
   rows.forEach((row) => {
-    if (row.workflow_id) map[`wf:${row.workflow_id}`] = row;
-    if (row.cid) map[`cid:${row.cid}`] = row;
+    const timestamp = recency(row);
+    const put = (key: string) => {
+      const current = map[key];
+      // `fetchAutomationRows` returns newest first; a plain assignment would
+      // leave the OLDEST row in the index. Republishing keeps the same CID and
+      // workflow id, so a stale inactive row could hide the active cron row.
+      if (!current || timestamp > recency(current)) {
+        map[key] = row;
+      }
+    };
+    if (row.workflow_id) put(`wf:${row.workflow_id}`);
+    if (row.cid) put(`cid:${row.cid}`);
   });
   return map;
 }
@@ -105,21 +127,21 @@ export async function setAutomationActive({
 }: ActivationChange): Promise<WorkflowAutomationRow> {
   const effectiveSchedule = schedule || row.schedule || "manual";
   const seconds = scheduleToSeconds(effectiveSchedule);
+  const now = new Date();
 
-  if (nextActive && seconds <= 0) {
+  if (nextActive && seconds <= 0 && !isOneOffSchedule(effectiveSchedule)) {
     throw new Error(
-      "Selecciona una frecuencia distinta de manual en el editor para activar este workflow.",
+      "Selecciona una frecuencia o un rango de fechas en el editor para activar este workflow.",
     );
   }
-
-  const now = new Date();
+  if (nextActive && isOneOffExpired(effectiveSchedule, now)) {
+    throw new Error("El rango de fechas ya terminó. Elige un nuevo desde/hasta.");
+  }
   const update = nextActive
     ? {
         enabled: true,
         automation_status: "active",
-        next_run_at: new Date(
-          now.getTime() + Math.max(seconds, 30) * 1000,
-        ).toISOString(),
+        next_run_at: nextRunForSchedule(effectiveSchedule, now).toISOString(),
         failure_count: 0,
         last_error: null,
         lease_until: null,

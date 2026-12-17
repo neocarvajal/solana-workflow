@@ -1,5 +1,6 @@
 pub mod deposit_sol;
 pub mod deposit_spl;
+pub mod execute_swap;
 pub mod execute_transfer_sol;
 pub mod execute_transfer_spl;
 pub mod initialize_policy;
@@ -10,6 +11,7 @@ pub mod withdraw_spl;
 
 pub use deposit_sol::*;
 pub use deposit_spl::*;
+pub use execute_swap::*;
 pub use execute_transfer_sol::*;
 pub use execute_transfer_spl::*;
 pub use initialize_policy::*;

@@ -4,7 +4,7 @@ import { useWallet } from '@solana/wallet-adapter-react';
 import { Buffer } from 'buffer';
 import bs58 from 'bs58';
 import { Transaction, VersionedTransaction } from '@solana/web3.js';
-import { connection, publishWorkflowMemo,solexplorerUrl } from '@/lib/solana';
+import { connection, confirmTransactionOverHttp, publishWorkflowMemo,solexplorerUrl } from '@/lib/solana';
 import { getCluster, isMainnet, type SolanaCluster } from '@/lib/network';
 import {
   isAssetSupportedOnCluster,
@@ -12,7 +12,10 @@ import {
   supportedAssetLabel,
 } from '@/lib/vaultTokens';
 import { notifyTxSuccess } from '@/lib/tx-toast';
+import { useVaultReady } from '@/lib/useVaultReady';
 import MainnetPublishWarning from './MainnetPublishWarning';
+import ExecutionSettingsModal from './ExecutionSettingsModal';
+import ThemeToggle from './ThemeToggle';
 import { Switch } from '@/components/ui/switch';
 import {
   fetchAutomationRows,
@@ -27,13 +30,15 @@ import {
   getFlowNodes, getCanvasScale, setCanvasScale, subscribeScale, getScenarioName,
   setRunningNodeId, setAnimatingLineIndex, setErrorNodeId, saveWorkflow, saveLocalOnly,
   rememberSavedWorkflow, getSavedWorkflows,
-  getExecutionFrequency, setExecutionFrequency as persistExecutionFrequency, subscribeExecutionFrequency,
-  getExecutionMode, setExecutionMode as persistExecutionMode, subscribeExecutionMode,
+  getExecutionFrequency, subscribeExecutionFrequency,
+  getExecutionMode, subscribeExecutionMode,
   getWorkflowId, setWorkflowId, subscribeWorkflowId, subscribeOnchainMeta, type OnchainMeta,
   getScheduledRunState, subscribeScheduledRun, type ScheduledRunState,
 } from '@/lib/workflowStore';
 import {
-  EXECUTION_MODE_OPTIONS,
+  executionModeLabel,
+  nextRunForSchedule,
+  scheduleLabel,
   scheduleToSeconds,
   type ExecutionMode,
 } from '@/lib/schedule';
@@ -100,6 +105,7 @@ const BottomToolbar: React.FC = () => {
   const [scale, setScale] = useState(getCanvasScale());
   const [executionFrequency, setExecutionFrequency] = useState(getExecutionFrequency());
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(getExecutionMode());
+  const [executionSettingsOpen, setExecutionSettingsOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [lastTxData, setLastTxData] = useState<{ signature: string; actionType: string; blockhash?: string } | null>(null);
   const [scheduledRun, setScheduledRun] = useState<ScheduledRunState>(getScheduledRunState());
@@ -167,6 +173,10 @@ const BottomToolbar: React.FC = () => {
     onchainMeta && String(onchainMeta.signature || "").trim(),
   );
   const publishMode: "publish" | "update" = hasPublishedReference ? "update" : "publish";
+  const vaultReady = useVaultReady();
+  const vaultDisabledTitle = vaultReady
+    ? "Configurar bóveda y límites"
+    : "Publica el workflow on-chain para configurar la bóveda";
 
   const loadActivation = useCallback(async () => {
     if (!walletAddress) {
@@ -241,13 +251,15 @@ const BottomToolbar: React.FC = () => {
 
   const handleSave = async () => {
     if (!connected || !publicKey) {
-      toast.error("Wallet required", { description: "Please connect your wallet." });
+      toast.error("Wallet no conectada", {
+        description: "Conecta tu wallet para continuar.",
+      });
       return;
     }
 
     const wf = getWorkflow();
     if (!wf) {
-      toast.error("Build or generate a workflow first");
+      toast.error("Crea o genera un workflow primero");
       return;
     }
 
@@ -327,18 +339,19 @@ const BottomToolbar: React.FC = () => {
   const runSimulation = async () => {
     const nodes = getFlowNodes();
     if (nodes.length === 0) {
-      toast.error("Add at least one node to simulate the workflow");
+      toast.error("Añade al menos un nodo para simular el workflow");
       return;
     }
 
     setIsRunning(true);
     setErrorNodeId(null);
     const triggerEngine = new TriggerEngine();
-    toast.info("Starting workflow simulation...");
+    toast.info("Iniciando simulación del workflow…");
 
     let simulatedTxSnapshot = null;
     let activeNodeId: string | null = null;
     let triggerVariables: Record<string, unknown> = {};
+    let lastExecutedTx: { index: number; signature: string } | null = null;
 
     try {
       setLastTxData(null);
@@ -351,22 +364,22 @@ const BottomToolbar: React.FC = () => {
         const params = node.params || {};
 
         if (node.module.kind === "trigger") {
-          toast.info(`Validating trigger: ${node.module.name}...`);
+          toast.info(`Validando el trigger: ${node.module.name}…`);
           const evaluation = await triggerEngine.evaluateTrigger(node);
 
           if (!evaluation.triggered) {
             setErrorNodeId(node.id);
             setRunningNodeId(null);
             setAnimatingLineIndex(-1);
-            toast.error(`Condition not met: ${node.module.name}`);
+            toast.error(`No se cumplió la condición: ${node.module.name}`);
             return;
           }
 
           triggerVariables = evaluation.data;
-          toast.success("Trigger condition met!");
+          toast.success("¡Condición del trigger cumplida!");
 
         } else {
-          toast.info(`Executing step ${i}: ${node.module.name}...`);
+          toast.info(`Ejecutando paso ${i}: ${node.module.name}…`);
           await new Promise((r) => setTimeout(r, 1000));
 
           let desc = "Action executed successfully.";
@@ -381,31 +394,31 @@ const BottomToolbar: React.FC = () => {
 
               // Validate required parameters
               if (!amountParam) {
-                toast.error("Missing amount for transaction", {
-                  description: "Please configure the amount parameter in the node settings.",
+                toast.error("Falta el monto de la transferencia", {
+                  description: "Configura el monto en los ajustes del nodo.",
                 });
-                throw new Error("Missing amount parameter");
+                throw new Error("Falta el monto");
               }
               if (!assetParam) {
-                toast.error("Missing asset for transaction", {
-                  description: "Please configure the asset parameter in the node settings.",
+                toast.error("Falta el activo de la transferencia", {
+                  description: "Configura el activo en los ajustes del nodo.",
                 });
-                throw new Error("Missing asset parameter");
+                throw new Error("Falta el activo");
               }
 
               if (!toParam || toParam.trim() === "") {
-                toast.error("Missing recipient for transaction", {
-                  description: "Please configure the recipient wallet in the node settings.",
+                toast.error("Falta el destinatario de la transferencia", {
+                  description: "Configura la wallet destinataria en los ajustes del nodo.",
                 });
-                throw new Error("Missing recipient parameter");
+                throw new Error("Falta el destinatario");
               }
 
               const targetAmount = amountParam;
               const targetAsset = assetParam;
               const targetTo = toParam;
 
-              toast.info(`Preparing transfer of ${targetAmount} ${targetAsset}...`, {
-                description: "Please sign the transaction in your wallet",
+              toast.info(`Preparando transferencia de ${targetAmount} ${targetAsset}…`, {
+                description: "Firma la transacción en tu wallet",
               });
 
               const payload = {
@@ -437,26 +450,64 @@ const BottomToolbar: React.FC = () => {
               }
 
               if (!data?.serializedTx) {
-                throw new Error("Failed to simulate transaction");
+                throw new Error("No se pudo simular la transacción");
               }
 
               const transaction = Transaction.from(Buffer.from(data.serializedTx, "base64"));
 
               const signature = await sendTransaction(transaction, connection).catch((err) => {
                 if (err.name === "WalletSendTransactionError" || err.message?.includes("User rejected")) {
-                  throw new Error("Canceled By User");
+                  throw new Error("Cancelado por el usuario");
                 }
                 throw err;
               });
 
-              toast.info("Transaction broadcasted! Waiting for confirmation...");
-              await connection.confirmTransaction(signature, "confirmed");
+              toast.info("¡Transacción enviada! Esperando confirmación…");
+              await confirmTransactionOverHttp(connection, signature);
 
-              desc = `Successfully sent ${targetAmount} ${targetAsset} to ${targetTo.slice(0, 6)}...`;
+              desc = `Se envió ${targetAmount} ${targetAsset} a ${targetTo.slice(0, 6)}... correctamente`;
               stepSignature = signature;
+              lastExecutedTx = { index: i, signature };
               simulatedTxSnapshot = { signature, actionType: "send_transaction" };
               setLastTxData(simulatedTxSnapshot);
+            } else if (node.module.type === "http_request") {
+              const method = String(node.params.method || "GET").toUpperCase();
+              const url = String(node.params.url || "").trim();
+              if (!url) {
+                throw new Error("Falta la URL del HTTP Request");
+              }
+
+              // The browser cannot always call arbitrary third-party URLs
+              // directly (CORS/mixed content). Proxy through our own API so the
+              // HTTP Request node behaves the same as the server-side cron.
+              const response = await fetch("/api/http-request", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  method,
+                  url,
+                  body: node.params.body,
+                }),
+              });
+
+              if (!response.ok) {
+                const errorBody = await response.json().catch(() => ({}));
+                throw new Error(
+                  errorBody.detail
+                    ? `HTTP ${response.status}: ${errorBody.detail}`
+                    : `HTTP ${response.status} al llamar ${url}`,
+                );
+              }
+
+              desc = `${method} ${url} respondió ${response.status}`;
             } else if (node.module.type === "send_alert") {
+              const txContext: Record<string, unknown> = {};
+              if (lastExecutedTx && i === lastExecutedTx.index + 1) {
+                const txUrl = solexplorerUrl(lastExecutedTx.signature, getCluster());
+                txContext.txUrl = txUrl;
+                txContext.explorerUrl = txUrl;
+                txContext.txSignature = lastExecutedTx.signature;
+              }
               const alertResult = await sendAlert({
                 channel: node.params.channel || "app",
                 title: node.params.title,
@@ -466,8 +517,10 @@ const BottomToolbar: React.FC = () => {
                 webhookUrl: node.params.webhookUrl,
                 phone: node.params.phone,
                 ownerWallet: publicKey?.toBase58(),
+                nodeId: node.params.nodeKey,
                 variables: {
                   ...triggerVariables,
+                  ...txContext,
                   trigger: triggerVariables,
                   workflow: getScenarioName(),
                 },
@@ -483,61 +536,142 @@ const BottomToolbar: React.FC = () => {
               const { amount, from, to } = node.params;
   
               if (!amount || !from || !to) {
-                throw new Error("Missing swap parameters (amount, from, or to)");
+                throw new Error("Faltan parámetros del swap (monto, origen o destino)");
               }
 
-              toast.info("Preparing swap...");
+              const fromLabel = String(from || "").slice(0, 6);
+              const toLabel = String(to || "").slice(0, 6);
+              const cluster = getCluster();
+              const provider = String(node.params.provider || "auto");
+              const slippageBps = Math.max(
+                1,
+                Math.round(Number(node.params.slippage || 1) * 100),
+              );
 
-              // 1. Llamar a tu Edge Function para obtener el "Order" (Jupiter v2)
-              const { transaction, requestId } = await supabase.functions.invoke("simulate-swap", {
+              toast.info("Preparando swap…");
+
+              const { data: swapOrder, error: swapOrderError } = await supabase.functions.invoke("simulate-swap", {
                 body: {
                   owner: publicKey?.toBase58(),
-                  params: { fromMint: from, toMint: to, amount: amount }
-                }
-              }).then(res => res.data);
-
-              if (!transaction || !requestId) throw new Error("Failed to initialize swap order");
-
-              // 2. Deserializar la VersionedTransaction (v0)
-              const swapTxBuffer = Buffer.from(transaction, "base64");
-              const tx = VersionedTransaction.deserialize(swapTxBuffer);
-              // 3. FIRMA (Importante: NO enviar a la red todavía)
-              // Asegúrate de que tu objeto 'wallet' tenga el método signTransaction
-              // Si usas el hook 'useWallet' de @solana/wallet-adapter-react:
-              const signedTx = await wallet.signTransaction(tx); 
-
-              // 4. Ejecución gestionada por Jupiter (Managed Landing)
-              toast.info("Executing swap via Jupiter...");
-              
-              const executeResult = await fetch("https://api.jup.ag/swap/v2/execute", {
-                method: "POST",
-                headers: { 
-                  "Content-Type": "application/json",
-                  "x-api-key": process.env.NEXT_PUBLIC_JUPITER_API
+                  cluster,
+                  params: {
+                    fromMint: from,
+                    toMint: to,
+                    amount: amount,
+                    slippageBps,
+                    provider,
+                  },
                 },
-                body: JSON.stringify({
-                  signedTransaction: Buffer.from(signedTx.serialize()).toString("base64"),
-                  requestId: requestId,
-                }),
-              }).then(r => r.json());
-
-              if (executeResult.error) {
-                console.error("Jupiter Execute Error:", executeResult);
-                throw new Error(`Execution failed: ${executeResult.error}`);
+              });
+              if (swapOrderError) {
+                throw new Error(swapOrderError.message || "No se pudo inicializar la orden de swap");
               }
+              const swapError = swapOrder?.error;
+              if (swapError) throw new Error(String(swapError));
 
-              // 5. Éxito
-              desc = `Swapped ${amount} ${from.slice(0, 4)}... to ${to.slice(0, 4)}...`;
-              if (executeResult.signature) {
-                stepSignature = executeResult.signature;
-                notifyTxSuccess("Swap completado correctamente", executeResult.signature, {
-                  description: desc,
-                });
+              // Devnet (o par sin ruta): el proveedor no puede cotizar y el
+              // servidor devuelve `simulated` para no romper el flujo.
+              if (swapOrder?.simulated) {
+                toast.info("Simulando swap (el proveedor no tiene ruta en esta red)…");
+                await new Promise((r) => setTimeout(r, 900));
+                const reason = swapOrder.reason || swapOrder.detail || "sin ruta disponible";
+                desc = `[Simulado ${swapOrder.provider || "swap"}] Swap de ${amount} ${fromLabel}... a ${toLabel}... (${reason})`;
+                stepSignature = null;
+                simulatedTxSnapshot = { signature: null, actionType: "swap_simulated" };
+                setLastTxData(simulatedTxSnapshot);
+                toast.success("Swap simulado correctamente", { description: desc });
+              } else if (swapOrder?.provider === "raydium") {
+                const transactions: string[] = Array.isArray(swapOrder.transactions)
+                  ? swapOrder.transactions
+                  : swapOrder.transaction
+                    ? [swapOrder.transaction]
+                    : [];
+                if (transactions.length === 0) {
+                  throw new Error("Raydium no devolvió una transacción válida");
+                }
+                if (!wallet.signTransaction) {
+                  throw new Error("La wallet conectada no soporta firmar transacciones para swap.");
+                }
+
+                toast.info("Firmando y enviando swap vía Raydium…");
+                let lastSignature: string | null = null;
+
+                for (const base64Tx of transactions) {
+                  const tx = VersionedTransaction.deserialize(Buffer.from(base64Tx, "base64"));
+                  const signedTx = await wallet.signTransaction(tx).catch((err: any) => {
+                    if (err?.name === "WalletSignTransactionError" || err?.message?.toLowerCase?.().includes("reject")) {
+                      throw new Error("Cancelado por el usuario");
+                    }
+                    throw err;
+                  });
+                  lastSignature = await connection.sendRawTransaction(signedTx.serialize(), {
+                    skipPreflight: false,
+                    maxRetries: 3,
+                  });
+                  await confirmTransactionOverHttp(connection, lastSignature);
+                }
+
+                desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}... vía Raydium`;
+                stepSignature = lastSignature;
+                simulatedTxSnapshot = { signature: lastSignature, actionType: "swap" };
+                setLastTxData(simulatedTxSnapshot);
               } else {
-                toast.success("Swap completed successfully!", { description: desc });
+                const transaction = swapOrder?.transaction;
+                const requestId = swapOrder?.requestId;
+                if (!transaction || !requestId) throw new Error("No se pudo inicializar la orden de swap");
+
+                // Deserializar la VersionedTransaction (v0)
+                const tx = VersionedTransaction.deserialize(Buffer.from(transaction, "base64"));
+
+                // Firmar (no enviar a la red; Jupiter execute la aterriza)
+                if (!wallet.signTransaction) {
+                  throw new Error("La wallet conectada no soporta firmar transacciones para swap.");
+                }
+                const signedTx = await wallet.signTransaction(tx).catch((err: any) => {
+                  if (err?.name === "WalletSignTransactionError" || err?.message?.toLowerCase?.().includes("reject")) {
+                    throw new Error("Cancelado por el usuario");
+                  }
+                  throw err;
+                });
+
+                // Ejecución gestionada por Jupiter (Managed Landing)
+                toast.info("Ejecutando swap vía Jupiter…");
+
+                const jupiterApiKey = process.env.NEXT_PUBLIC_JUPITER_API || process.env.NEXT_PUBLIC_JUPITER_API_KEY || "";
+                const executeHeaders: Record<string, string> = { "Content-Type": "application/json" };
+                if (jupiterApiKey) executeHeaders["x-api-key"] = jupiterApiKey;
+
+                const executeRes = await fetch("https://api.jup.ag/swap/v2/execute", {
+                  method: "POST",
+                  headers: executeHeaders,
+                  body: JSON.stringify({
+                    signedTransaction: Buffer.from(signedTx.serialize()).toString("base64"),
+                    requestId: requestId,
+                  }),
+                });
+
+                const executeText = await executeRes.text();
+                let executeResult: any = {};
+                try { executeResult = executeText ? JSON.parse(executeText) : {}; } catch { executeResult = { raw: executeText }; }
+
+                if (!executeRes.ok || executeResult.error) {
+                  console.error("Jupiter Execute Error:", executeRes.status, executeResult);
+                  const msg = executeResult?.error || executeResult?.message || executeResult?.raw || `HTTP ${executeRes.status}`;
+                  throw new Error(`Falló la ejecución: ${msg}`);
+                }
+
+                desc = `Swap de ${amount} ${fromLabel}... a ${toLabel}... vía Jupiter`;
+                if (executeResult.signature) {
+                  stepSignature = executeResult.signature;
+                  notifyTxSuccess("Swap completado correctamente", executeResult.signature, {
+                    description: desc,
+                  });
+                } else {
+                  toast.success("¡Swap completado correctamente!", { description: desc });
+                }
+                simulatedTxSnapshot = { signature: executeResult.signature || null, actionType: "swap" };
+                setLastTxData(simulatedTxSnapshot);
               }
-              simulatedTxSnapshot = { signature: executeResult.signature, actionType: "swap" };
-              setLastTxData(simulatedTxSnapshot);
             }
               // desc = `Swapped ${node.params.amount || 1} ${node.params.from || 'SOL'} for ${node.params.to || 'USDC'} via Jupiter`;
             if (stepSignature) {
@@ -545,15 +679,24 @@ const BottomToolbar: React.FC = () => {
                 description: desc,
               });
             } else {
-              toast.success(`Step ${i} completed: ${node.module.name}`, { description: desc });
+              toast.success(`Paso ${i} completado: ${node.module.name}`, { description: desc });
             }
           } catch (err: any) {
-            if (err.message === "Canceled By User") {
+            if (err.message === "Cancelado por el usuario") {
               throw err;
             }
             setErrorNodeId(node.id);
             console.error("Step execution error:", err);
-            throw new Error(`Step ${i} failed: ${err.message}`);
+            const raw = err?.message || String(err);
+            if (raw.includes("insufficient lamports")) {
+              const m = raw.match(/insufficient lamports (\d+), need (\d+)/);
+              const have = m ? (Number(m[1]) / 1e9).toFixed(6) : "?";
+              const need = m ? (Number(m[2]) / 1e9).toFixed(6) : "?";
+              throw new Error(
+                `El paso ${i} falló: saldo SOL insuficiente para pagar rent/fees (tienes ${have} SOL, se requieren ~${need} SOL). Fondea con SOL la wallet que firma/paga esta transacción.`
+              );
+            }
+            throw new Error(`El paso ${i} falló: ${raw}`);
           }
         }
 
@@ -571,14 +714,14 @@ const BottomToolbar: React.FC = () => {
           description: "La simulación del canvas firma desde tu wallet y no mueve fondos de la bóveda.",
         });
       } else {
-        toast.success("Workflow simulation completed successfully! 🎉");
+        toast.success("¡Simulación del workflow completada correctamente! 🎉");
       }
       if (simulatedTxSnapshot) setIsModalOpen(true);
 
     } catch (err: any) {
       console.error(err);
-      toast.error(err.message || "Simulation failed");
-      if (activeNodeId && err?.message !== "Canceled By User") {
+      toast.error(err.message || "La simulación falló");
+      if (activeNodeId && err?.message !== "Cancelado por el usuario") {
         setErrorNodeId(activeNodeId);
       }
       setRunningNodeId(null);
@@ -607,19 +750,38 @@ const BottomToolbar: React.FC = () => {
     continuePublish(publishMode);
   };
 
+  // The vault panel asks for a published workflow before creating a vault so
+  // the PDA can always be recovered from the on-chain reference.
+  useEffect(() => {
+    const publish = () => publishOnchain();
+    window.addEventListener("publish-workflow", publish);
+    return () => window.removeEventListener("publish-workflow", publish);
+  });
+
   const performPublish = async (mode: "publish" | "update" = "publish") => {
     // Rebuild from the canvas so the IPFS JSON always matches what the user
     // sees, including the latest node parameters and positions.
-    const currentWorkflow = nodesToWorkflow(getScenarioName(), getFlowNodes());
+    const flowNodes = getFlowNodes();
+    const currentWorkflow = nodesToWorkflow(getScenarioName(), flowNodes);
     const wf = currentWorkflow || getWorkflow();
     if (!wf) {
-      toast.error("Build or generate a workflow first");
+      if (flowNodes.length === 0) {
+        toast.error("Crea o genera un workflow primero");
+      } else if (flowNodes[0]?.module.kind !== "trigger") {
+        toast.error("El primer nodo debe ser un trigger", {
+          description: "Añade un trigger (por ejemplo Schedule o Price Monitor) al inicio del workflow.",
+        });
+      } else {
+        toast.error("No se pudo construir el workflow", {
+          description: "Revisa que el workflow tenga un trigger y al menos un paso válido.",
+        });
+      }
       return;
     }
 
     if (!connected || !publicKey) {
-      toast.error("Wallet not connected", {
-        description: "Please connect any Solana wallet using the top button."
+      toast.error("Wallet no conectada", {
+        description: "Conecta tu wallet con el botón superior."
       });
       return;
     }
@@ -670,7 +832,7 @@ const BottomToolbar: React.FC = () => {
     const workflowName = (wf.name && wf.name.trim() !== "") ? wf.name : "Untitled Workflow";
     const automationStatus = schedule !== "manual" ? "active" : "inactive";
     const nextRunAt = automationStatus === "active"
-      ? new Date(Date.now() + scheduleSeconds * 1000).toISOString()
+      ? nextRunForSchedule(schedule).toISOString()
       : null;
     const publishableWorkflow = {
       ...wf,
@@ -689,16 +851,17 @@ const BottomToolbar: React.FC = () => {
       workflow_id: workflowId,
       execution_mode: executionMode,
       schedule_seconds: scheduleSeconds,
+      next_run_at: nextRunAt,
     };
 
     // 2. Llamada a Supabase (IPFS)
     const { data: pin, error: pinErr, response } = await supabase.functions.invoke("pin-to-ipfs", { body });
     if (pinErr) {
       const errorBody = response ? await response.json().catch(() => ({})) : {};
-      throw new Error(errorBody.error?.message || pinErr.message || "IPFS Pinning failed");
+      throw new Error(errorBody.error?.message || pinErr.message || "Falló el guardado en IPFS");
     }
     const cid = pin?.cid;
-    if (!cid) throw new Error("IPFS did not return a CID");
+    if (!cid) throw new Error("IPFS no devolvió un CID");
 
     // 3. Publicación On-Chain
     const prev = getOnchainMeta();
@@ -725,6 +888,9 @@ const BottomToolbar: React.FC = () => {
             next_run_at: preservedExecution.next_run_at,
           }
         : {
+            // Keep the UI switch and the cron in sync: the scheduler claims
+            // rows where `enabled` AND `automation_status` are both active.
+            enabled: automationStatus === "active",
             automation_status: automationStatus,
             next_run_at: nextRunAt,
           }),
@@ -803,7 +969,7 @@ const BottomToolbar: React.FC = () => {
     );
   } catch (e: any) {
     console.error("--- PUBLISH ERROR ---", e);
-    toast.error(e.message || "Publish failed");
+    toast.error(e.message || "La publicación falló");
   } finally {
     setPublishing(false);
   }
@@ -822,12 +988,12 @@ const BottomToolbar: React.FC = () => {
 
   return (
     <>
-      <div className="z-30 w-full shrink-0 border-t border-border bg-background px-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2 sm:h-12 sm:px-4 sm:py-0">
-        <div className="flex flex-wrap items-center justify-between gap-2 sm:h-full sm:flex-nowrap">
-          <div className="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar sm:gap-2">
+      <div className="dapp-toolbar relative z-30 w-full shrink-0 border-t border-border bg-background px-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2 lg:h-12 lg:px-4 lg:py-0">
+        <div className="flex flex-wrap items-center gap-2 lg:h-full lg:flex-nowrap lg:justify-between lg:gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 lg:flex-nowrap lg:justify-start">
             <button
               onClick={handleSave}
-              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-colors hover:bg-muted"
+              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted"
             >
               <Save className="h-4 w-4" />
               <span>Guardar</span>
@@ -835,7 +1001,7 @@ const BottomToolbar: React.FC = () => {
             <button
               onClick={runSimulation}
               disabled={isRunning || scheduledRun.status === "running"}
-              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-colors hover:bg-muted disabled:opacity-50"
+              className="flex min-h-10 shrink-0 items-center gap-1 rounded-md px-2 py-2 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted disabled:opacity-50"
               title={
                 scheduledRun.status === "running"
                   ? "El cron está ejecutando este workflow"
@@ -853,7 +1019,7 @@ const BottomToolbar: React.FC = () => {
             </button>
             {(scheduledRun.status === "queued" || scheduledRun.status === "running") && (
               <span
-                className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 text-[11px] font-medium text-primary"
+                className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2 text-[11px] font-medium text-primary transition-all duration-150 active:scale-95"
                 title={
                   scheduledRun.workflowName
                     ? `${scheduledRun.workflowName} · ${scheduledRun.status === "queued" ? "esperando al cron" : "ejecución programada en curso"}`
@@ -869,7 +1035,7 @@ const BottomToolbar: React.FC = () => {
             <button
               onClick={publishOnchain}
               disabled={publishing}
-              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-gradient-purple-cyan px-2.5 py-1.5 text-sm font-medium text-white transition-all hover:opacity-90 disabled:opacity-60"
+              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-md bg-gradient-purple-cyan px-2.5 py-1.5 text-sm font-medium text-white transition-all duration-150 active:scale-95 hover:opacity-90 disabled:opacity-60"
               title={
                 publishMode === "update"
                   ? "Actualizar la referencia on-chain de este workflow a la nueva versión"
@@ -884,93 +1050,78 @@ const BottomToolbar: React.FC = () => {
                 <Upload className="h-4 w-4" />
               )}
               <span className="whitespace-nowrap">
-                <span className="sm:hidden">
+                <span className="lg:hidden">
                   {publishMode === "update" ? "Actualizar" : "Publicar"}
                 </span>
-                <span className="hidden sm:inline">
+                <span className="hidden lg:inline">
                   {publishMode === "update" ? "Actualizar workflow on-chain" : "Publicar on-chain"}
                 </span>
               </span>
             </button>
 
-            <div
-              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-full bg-muted/50 px-2"
-              onClick={(event) => event.stopPropagation()}
-            >
-              <Switch
-                checked={isWorkflowActive}
-                onCheckedChange={(checked) => void handleToggleActivation(checked)}
-                disabled={
-                  !activationRow ||
-                  togglingActivation ||
-                  (executionFrequency === "manual" && !isWorkflowActive)
-                }
-                title={activationTitle}
-                aria-label={isWorkflowActive ? "Desactivar workflow" : "Activar workflow"}
-              />
-              <span className="whitespace-nowrap text-xs text-muted-foreground">
-                {togglingActivation ? "…" : isWorkflowActive ? "Activo" : "Inactivo"}
-              </span>
-            </div>
-
-            <button
-              onClick={() => window.dispatchEvent(new Event("open-vault"))}
-              className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-full border border-border px-2.5 py-1.5 text-sm text-foreground transition-colors hover:bg-muted"
-              title="Configurar bóveda y límites"
-              aria-label="Abrir bóveda y límites"
-            >
-              <Landmark className="h-4 w-4" />
-              <span className="whitespace-nowrap">
-                <span className="sm:hidden">Bóveda</span>
-                <span className="hidden sm:inline">Bóveda y límites</span>
-              </span>
-            </button>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1 rounded-full bg-muted/50">
-            <div className="flex items-center gap-1 px-2 py-0 text-muted-foreground">
-              <Clock className="h-4 w-4 shrink-0" />
-              <select
-                value={executionFrequency}
-                onChange={(event) => persistExecutionFrequency(event.target.value)}
-                className="h-10 w-[8.5rem] border-none bg-transparent text-base focus:outline-none sm:w-auto sm:text-sm"
-                aria-label="Frecuencia de ejecución"
-                title="Frecuencia con la que se ejecutará el workflow publicado on-chain"
+            {/* Switch, vault and theme share one compact row on mobile so the
+                canvas keeps as much height as possible. */}
+            <div className="flex w-full min-w-0 items-center gap-2 lg:w-auto lg:shrink-0">
+              <div
+                className="flex min-h-10 shrink-0 items-center gap-1.5 rounded-full bg-muted/50 px-2"
+                onClick={(event) => event.stopPropagation()}
               >
-                <option value="30s">30 segundos</option>
-                <option value="1m">1 minuto</option>
-                <option value="2m">2 minutos</option>
-                <option value="5m">5 minutos</option>
-                <option value="15m">15 minutos</option>
-                <option value="30m">30 minutos</option>
-                <option value="1h">1 hora</option>
-                <option value="6h">6 horas</option>
-                <option value="24h">1 día</option>
-                <option value="manual">Manual</option>
-              </select>
-            </div>
-          </div>
+                <Switch
+                  checked={isWorkflowActive}
+                  onCheckedChange={(checked) => void handleToggleActivation(checked)}
+                  disabled={
+                    !activationRow ||
+                    togglingActivation ||
+                    (executionFrequency === "manual" && !isWorkflowActive)
+                  }
+                  title={activationTitle}
+                  aria-label={isWorkflowActive ? "Desactivar workflow" : "Activar workflow"}
+                />
+                <span className="whitespace-nowrap text-xs text-muted-foreground">
+                  {togglingActivation ? "…" : isWorkflowActive ? "Activo" : "Inactivo"}
+                </span>
+              </div>
 
-          <div className="flex shrink-0 items-center gap-1 rounded-full bg-muted/50">
-            <div className="flex items-center gap-1 px-2 py-0 text-muted-foreground">
-              <ShieldCheck className="h-4 w-4 shrink-0" />
-              <select
-                value={executionMode}
-                onChange={(event) => persistExecutionMode(event.target.value)}
-                className="h-10 w-[9.5rem] border-none bg-transparent text-base focus:outline-none sm:w-auto sm:text-sm"
-                aria-label="Modo de ejecución"
-                title="Define si el cron solo avisa o si puede mover fondos desde una bóveda autorizada"
+              <button
+                onClick={() => window.dispatchEvent(new Event("open-vault"))}
+                disabled={!vaultReady}
+                className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-full border border-border px-2.5 py-1.5 text-sm text-foreground transition-all duration-150 active:scale-95 hover:bg-muted disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent lg:flex-none"
+                title={vaultDisabledTitle}
+                aria-label="Abrir bóveda"
               >
-                {EXECUTION_MODE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
+                <Landmark className="h-4 w-4" />
+                <span className="whitespace-nowrap">Bóveda</span>
+              </button>
+
+              <ThemeToggle inline />
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex w-full min-w-0 items-stretch gap-2 lg:w-auto lg:justify-end">
+          <button
+            type="button"
+            onClick={() => setExecutionSettingsOpen(true)}
+            className="flex h-10 min-w-0 flex-1 items-center gap-1.5 rounded-full bg-muted/50 px-2 text-xs text-foreground transition-colors hover:bg-muted lg:flex-none"
+            title={`Frecuencia: ${scheduleLabel(executionFrequency)}`}
+            aria-label="Configurar frecuencia y modo de ejecución"
+          >
+            <Clock className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 truncate">{scheduleLabel(executionFrequency)}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setExecutionSettingsOpen(true)}
+            className="flex h-10 min-w-0 flex-1 items-center gap-1.5 rounded-full bg-muted/50 px-2 text-xs text-foreground transition-colors hover:bg-muted lg:flex-none"
+            title={`Modo: ${executionModeLabel(executionMode)}`}
+            aria-label="Configurar modo de ejecución"
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 truncate">{executionModeLabel(executionMode)}</span>
+          </button>
+
+          {/* On mobile the zoom controls float over the canvas instead. */}
+          <div className="hidden items-center justify-end gap-2 lg:flex">
             <button
               onClick={() => setCanvasScale(scale - 0.1)}
               className="flex h-10 w-10 items-center justify-center rounded-md text-foreground transition-colors hover:bg-muted"
@@ -989,8 +1140,13 @@ const BottomToolbar: React.FC = () => {
               <ZoomIn className="h-4 w-4" />
             </button>
           </div>
+          </div>
         </div>
       </div>
+      <ExecutionSettingsModal
+        open={executionSettingsOpen}
+        onClose={() => setExecutionSettingsOpen(false)}
+      />
       <TransactionSuccessModal
         isOpen={isModalOpen}
         onClose={setIsModalOpen}

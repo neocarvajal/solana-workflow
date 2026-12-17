@@ -44,16 +44,11 @@ const Landing: React.FC = () => {
       const settings = getSettings();
 
       const recipientWallet = settings.recipientWallet?.trim() || "";
-      const alertChannel = settings.alertChannel?.trim() || "";
 
       const contextParts: string[] = [];
 
       if (recipientWallet) {
         contextParts.push(`default recipient wallet is ${recipientWallet}`);
-      }
-
-      if (alertChannel) {
-        contextParts.push(`default alert channel is ${alertChannel}`);
       }
 
       const contextPrompt =
@@ -70,7 +65,7 @@ const Landing: React.FC = () => {
 
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
-      if (!data?.workflow) throw new Error("No workflow returned");
+      if (!data?.workflow) throw new Error("El servidor no devolvió un workflow");
 
       const wf = data.workflow as Workflow;
 
@@ -81,10 +76,10 @@ const Landing: React.FC = () => {
       setFlowNodes(nodes);
       setScenarioName(wf.name || "My Scenario");
 
-      toast.success("Workflow generated & loaded!");
+      toast.success("¡Workflow generado y cargado!");
       router.push("/dashboard");
     } catch (e: any) {
-      toast.error(e.message || "Failed to generate");
+      toast.error(e.message || "No se pudo generar el workflow");
     } finally {
       setLoading(false);
     }
@@ -105,8 +100,11 @@ const Landing: React.FC = () => {
       <div className="landing-orb landing-orb-2" />
       <div className="landing-orb landing-orb-3" />
 
-      <main className="relative z-10 flex flex-1 flex-col items-center justify-start overflow-y-auto px-4 py-6 sm:justify-center sm:px-6">
-        <div className="w-full max-w-2xl flex flex-col justify-center">
+      <main className="relative z-10 flex flex-1 flex-col items-center overflow-y-auto px-4 py-6 sm:px-6">
+        {/* `my-auto` centres the card when there is room, but unlike
+            `justify-center` it never clips the heading under the top nav
+            when the viewport is short. */}
+        <div className="my-auto flex w-full max-w-2xl flex-col justify-center">
 
           <div className="flex justify-center mb-4 md:mb-5">
             <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-primary/10 border border-primary/20 text-primary text-[11px] font-semibold tracking-wide">

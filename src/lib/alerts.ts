@@ -21,6 +21,8 @@ export interface AlertInput {
   webhookUrl?: string;
   phone?: string;
   ownerWallet?: string;
+  /** Stable identifier of the Alert node that owns this delivery. */
+  nodeId?: string;
   /** Data from the trigger, used to resolve {{price}}, {{asset}}, etc. */
   variables?: Record<string, unknown>;
 }
@@ -31,6 +33,43 @@ export interface AlertResult {
   provider?: string;
   message: string;
   status?: number;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+export function isValidAlertEmail(value: unknown): boolean {
+  return EMAIL_RE.test(String(value || "").trim());
+}
+
+/** Which channels have their provider credentials configured in Supabase. */
+export async function fetchAlertChannelHealth(
+  ownerWallet?: string,
+  nodeId?: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const key =
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    if (!url || !key) return null;
+
+    const params = new URLSearchParams();
+    if (ownerWallet) params.set("ownerWallet", ownerWallet);
+    if (nodeId) params.set("nodeId", nodeId);
+    const query = params.toString();
+    const response = await fetch(`${url}/functions/v1/send-alert${query ? `?${query}` : ""}`, {
+      method: "GET",
+      headers: { apikey: key, Authorization: `Bearer ${key}` },
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const channels = data?.channels ?? data;
+    return channels && typeof channels === "object"
+      ? (channels as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeAlertChannel(value: unknown): AlertChannel {
@@ -113,7 +152,7 @@ function formatAlertValue(key: string, value: unknown, variables: Record<string,
 export function resolveAlertMessage(
   template: string,
   variables?: Record<string, unknown>,
-  options?: { appendPriceContext?: boolean },
+  options?: { appendPriceContext?: boolean; appendTransactionContext?: boolean },
 ): string {
   const input = String(template || "");
   const source = asRecord(variables);
@@ -125,11 +164,19 @@ export function resolveAlertMessage(
     timestamp: source.timestamp ?? new Date().toISOString(),
   };
 
-  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (token, path: string) => {
+  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_token, path: string) => {
     const value = getPath(flat, path);
-    if (value === undefined || value === null || value === "") return token;
+    if (value === undefined || value === null || value === "") return "";
     return formatAlertValue(path, value, flat);
   });
+
+  // Limpia placeholders no resueltos y espacios sobrantes.
+  resolved = resolved
+    .replace(/\{\{\s*[\w.]+\s*\}\}/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 
   if (options?.appendPriceContext !== false && input.trim()) {
     const rawPrice = flat.price;
@@ -155,6 +202,19 @@ export function resolveAlertMessage(
     }
   }
 
+  // When an Alert follows a successful wallet transfer, run-workflow passes
+  // the explorer URL. Include the link even if the template doesn't name it.
+  const rawTxUrl = flat.txUrl ?? flat.explorerUrl ?? flat.transactionUrl;
+  const txUrl = typeof rawTxUrl === "string" ? rawTxUrl.trim() : "";
+  if (
+    options?.appendTransactionContext !== false &&
+    txUrl &&
+    input.trim() &&
+    !resolved.includes(txUrl)
+  ) {
+    resolved = `${resolved}\n\nVer transacción: ${txUrl}`;
+  }
+
   return resolved.trim();
 }
 
@@ -167,13 +227,14 @@ function resolvePayload(input: AlertInput) {
     title: resolveAlertMessage(
       String(input.title || "").trim() || "Alerta de Solana Workflow",
       variables,
-      { appendPriceContext: false },
+      { appendPriceContext: false, appendTransactionContext: false },
     ),
-    email: String(input.email || "").trim() || settings.alertEmail.trim(),
-    chatId: String(input.chatId || "").trim() || settings.telegramChatId.trim(),
-    webhookUrl: String(input.webhookUrl || "").trim() || settings.discordWebhookUrl.trim(),
-    phone: String(input.phone || "").trim() || settings.whatsappPhone.trim(),
-    ownerWallet: input.ownerWallet || "",
+    email: String(input.email || "").trim(),
+    chatId: String(input.chatId || "").trim(),
+    webhookUrl: String(input.webhookUrl || "").trim(),
+    phone: String(input.phone || "").trim(),
+    ownerWallet: input.ownerWallet || settings.recipientWallet.trim(),
+    nodeId: String(input.nodeId || "").trim(),
   };
 }
 
@@ -202,6 +263,17 @@ export async function sendAlert(input: AlertInput): Promise<AlertResult> {
     addNotification({
       title: `No se pudo enviar por ${channelName}`,
       message,
+      channel,
+      status: "error",
+    });
+    return { ok: false, channel, message };
+  }
+
+  if (channel === "email" && !isValidAlertEmail(payload.email)) {
+    const message = "Configura un email destinatario válido en el nodo.";
+    addNotification({
+      title: "No se pudo enviar por Email",
+      message: `${payload.message}\n\n${message}`,
       channel,
       status: "error",
     });

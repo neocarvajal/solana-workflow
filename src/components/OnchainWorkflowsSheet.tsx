@@ -46,7 +46,7 @@ const OnchainWorkflowsSheet: React.FC<OnchainWorkflowsSheetProps> = ({ hideTrigg
 
   const load = useCallback(async () => {
     if (!publicKey) {
-      toast.error("Connect your wallet first");
+      toast.error("Conecta tu wallet primero");
       return;
     }
 
@@ -155,7 +155,7 @@ const OnchainWorkflowsSheet: React.FC<OnchainWorkflowsSheetProps> = ({ hideTrigg
 
   const loadOne = async (e: OnchainEntry) => {
     if (!publicKey) {
-      toast.error("Connect your wallet first");
+      toast.error("Conecta tu wallet primero");
       return;
     }
 
@@ -215,7 +215,9 @@ const OnchainWorkflowsSheet: React.FC<OnchainWorkflowsSheetProps> = ({ hideTrigg
       setOpen(false);
       router.push({ pathname: "/dashboard", query: { id: record.id } });
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : "Could not fetch from IPFS");
+      toast.error(
+        err instanceof Error ? err.message : "No se pudo obtener el workflow desde IPFS",
+      );
     } finally {
       setLoadingCid(null);
     }
@@ -231,9 +233,9 @@ const OnchainWorkflowsSheet: React.FC<OnchainWorkflowsSheetProps> = ({ hideTrigg
           </button>
         </SheetTrigger>
       )}
-      <SheetContent className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[420px] sm:max-w-[420px] sm:p-6">
+      <SheetContent onInteractOutside={(e) => e.preventDefault()} className="w-full overflow-y-auto p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:w-[420px] sm:max-w-[420px] sm:p-6">
         <SheetHeader>
-          <SheetTitle className="flex items-center justify-between gap-2">
+          <SheetTitle className="flex items-center justify-between gap-2 pr-8">
             <span className="truncate">My on-chain workflows</span>
             <button
               onClick={load}

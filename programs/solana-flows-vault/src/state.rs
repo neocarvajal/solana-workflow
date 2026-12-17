@@ -121,3 +121,18 @@ pub struct SplAutomatedTransfer {
     pub total_spent: u64,
     pub executed_at: i64,
 }
+
+#[event]
+pub struct SwapExecuted {
+    pub owner: Pubkey,
+    pub workflow_id: String,
+    pub destination: Pubkey,
+    /// The policy asset that left the vault.
+    pub input_mint: Pubkey,
+    /// The asset that reached the destination. Default pubkey means native SOL.
+    pub output_mint: Pubkey,
+    pub amount_in: u64,
+    pub amount_out: u64,
+    pub total_spent: u64,
+    pub executed_at: i64,
+}

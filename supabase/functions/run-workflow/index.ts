@@ -1,6 +1,7 @@
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { deliverAlert, resolveAlertMessage } from "../_shared/alerts.ts";
+import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
   baseUnitsToAmount,
@@ -30,6 +31,55 @@ async function getDexPair(addr: string) {
   const r = await fetch(`https://api.dexscreener.com/latest/dex/pairs/solana/${addr}`);
   if (!r.ok) return null;
   return await r.json();
+}
+
+function raydiumApiHost(cluster: string): string {
+  return cluster === "mainnet-beta"
+    ? "https://api-v3.raydium.io"
+    : "https://api-v3-devnet.raydium.io";
+}
+
+function raydiumPositionHost(cluster: string): string {
+  return cluster === "mainnet-beta"
+    ? "https://dynamic-ipfs.raydium.io"
+    : "https://dynamic-ipfs-devnet.raydium.io";
+}
+
+async function getRaydiumPool(cluster: string, poolId: string): Promise<any | null> {
+  if (!poolId) return null;
+  const host = raydiumApiHost(cluster);
+  const res = await fetch(`${host}/pools/info/ids?ids=${encodeURIComponent(poolId)}`);
+  if (!res.ok) return null;
+  const body = await res.json().catch(() => null);
+  const data = Array.isArray(body?.data) ? body.data : body?.data?.data;
+  return Array.isArray(data) ? data[0] || null : null;
+}
+
+async function getRaydiumPosition(cluster: string, positionId: string): Promise<any | null> {
+  if (!positionId) return null;
+  const host = raydiumPositionHost(cluster);
+  const res = await fetch(`${host}/clmm/position?id=${encodeURIComponent(positionId)}`);
+  if (!res.ok) return null;
+  return await res.json().catch(() => null);
+}
+
+function raydiumPoolValue(pool: any, metric: string): number | null {
+  if (!pool) return null;
+  const raw =
+    metric === "tvl" ? pool.tvl
+      : metric === "volume24h" ? (pool?.day?.volumeQuote ?? pool?.day?.volume)
+        : metric === "fee24h" ? pool?.day?.volumeFee
+          : metric === "apr" ? pool?.day?.apr
+            : pool.price;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Same explorer URL format used by the client (src/lib/solana.ts). */
+function solanaExplorerTxUrl(signature: string, cluster?: string): string {
+  const activeCluster = (cluster || "devnet").trim();
+  const clusterQuery = activeCluster === "mainnet-beta" ? "" : `?cluster=${activeCluster}`;
+  return `https://explorer.solana.com/tx/${signature}${clusterQuery}`;
 }
 
 type Step = { type: string; params: Record<string, any> };
@@ -73,6 +123,16 @@ Deno.serve(async (req) => {
     let triggered = false;
     let triggerData: any = {};
     let vaultTransferExecuted = false;
+    const cluster = Deno.env.get("SOLANA_CLUSTER") || "devnet";
+    /** Last successful wallet transfer, so the next Alert can link the tx. */
+    let lastExecutedTx: { index: number; signature: string } | null = null;
+    /** A failed step blocks every downstream step (no false success alerts). */
+    let stopProcessing = false;
+    let failedStepIndex: number | null = null;
+    const blockStep = (index: number) => {
+      failedStepIndex = index;
+      stopProcessing = true;
+    };
 
     const t = workflow.trigger;
     if (t.type === "price_monitor") {
@@ -120,6 +180,37 @@ Deno.serve(async (req) => {
       if (!isNaN(val)) {
         triggered = t.params.condition === "above" ? val > t.params.value : val < t.params.value;
       }
+    } else if (t.type === "raydium_pool") {
+      const poolId = String(t.params.poolId || "").trim();
+      const metric = String(t.params.metric || "price");
+      const condition = String(t.params.condition || "below");
+      const threshold = Number(t.params.value);
+      const pool = await getRaydiumPool(cluster, poolId);
+      const value = raydiumPoolValue(pool, metric);
+      const symbolA = String(pool?.mintA?.symbol || "TOKEN_A");
+      const symbolB = String(pool?.mintB?.symbol || "TOKEN_B");
+      triggerData = {
+        asset: `${symbolA}/${symbolB}`,
+        poolId,
+        pair: `${symbolA}/${symbolB}`,
+        metric,
+        price: typeof pool?.price === "number" ? pool.price : null,
+        tvl: typeof pool?.tvl === "number" ? pool.tvl : null,
+        volume24h: Number(pool?.day?.volumeQuote) || null,
+        fee24h: Number(pool?.day?.volumeFee) || null,
+        apr: Number(pool?.day?.apr) || null,
+        value,
+        condition,
+        threshold: Number.isFinite(threshold) ? threshold : null,
+      };
+      logs.push({ step: "trigger", type: t.type, poolId, metric, value, condition });
+      if (value !== null) {
+        triggered = condition === "price"
+          ? true
+          : condition === "above"
+            ? value > threshold
+            : value < threshold;
+      }
     } else {
       // schedule / webhook → assume triggered when invoked manually
       triggered = true;
@@ -129,13 +220,13 @@ Deno.serve(async (req) => {
     if (!triggered) {
       logs.push({ result: "condition_not_met" });
     } else {
-      for (const step of workflow.steps) {
+      for (const [stepIndex, step] of workflow.steps.entries()) {
+        if (stopProcessing) break;
         try {
           if (step.type === "send_transaction") {
             const requestedAsset = String(step.params.asset || "SOL").toUpperCase();
             const payload = { to: step.params.to, amount: step.params.amount, asset: requestedAsset };
             if (financialAutomation) {
-              const cluster = Deno.env.get("SOLANA_CLUSTER") || "devnet";
               const asset = normalizeVaultAsset(requestedAsset);
               const requestedDestination = step.params.to
                 ? String(step.params.to)
@@ -154,15 +245,16 @@ Deno.serve(async (req) => {
                 }
               }
 
-              if (executionMode !== "vault_transfer") {
+              if (executionMode !== "vault_transfer" && executionMode !== "vault_dca") {
                 logs.push({
                   step: "send_transaction",
                   skipped: true,
                   reason: "execution_mode_not_implemented",
                   executionMode,
                   payload,
-                  note: "Este modo de fondos todavía no tiene una ruta de ejecución.",
+                  note: "Este modo de fondos todavía no tiene una ruta de ejecución para transferencias.",
                 });
+                blockStep(stepIndex);
               } else if (!vaultExecutionEnabled) {
                 logs.push({
                   step: "send_transaction",
@@ -172,6 +264,7 @@ Deno.serve(async (req) => {
                   payload,
                   note: "El ejecutor de la bóveda está pausado en el servidor (kill switch).",
                 });
+                blockStep(stepIndex);
               } else if (!ownerWallet || !stableWorkflowId) {
                 logs.push({
                   step: "send_transaction",
@@ -181,15 +274,7 @@ Deno.serve(async (req) => {
                   payload,
                   note: "No se puede derivar la bóveda sin owner y workflow_id.",
                 });
-              } else if (vaultTransferExecuted) {
-                logs.push({
-                  step: "send_transaction",
-                  skipped: true,
-                  reason: "only_one_vault_transfer_per_run",
-                  executionMode,
-                  payload,
-                  note: "Solo se permite una transferencia de bóveda por ejecución.",
-                });
+                blockStep(stepIndex);
               } else if (assetError) {
                 logs.push({
                   step: "send_transaction",
@@ -201,6 +286,7 @@ Deno.serve(async (req) => {
                   payload,
                   note: assetError,
                 });
+                blockStep(stepIndex);
               } else if (
                 amountBaseUnits === null ||
                 !Number.isSafeInteger(amountBaseUnits) ||
@@ -214,6 +300,7 @@ Deno.serve(async (req) => {
                   payload,
                   note: "El monto debe ser un número positivo en el activo indicado.",
                 });
+                blockStep(stepIndex);
               } else if (!supabaseUrl || !serviceKey) {
                 logs.push({
                   step: "send_transaction",
@@ -222,7 +309,10 @@ Deno.serve(async (req) => {
                   executionMode,
                   payload,
                 });
+                blockStep(stepIndex);
               } else {
+                const transferNodeKey = String(step.params.vaultNodeKey || "").trim();
+                const transferScopedWorkflowId = vaultScopeId(stableWorkflowId, transferNodeKey);
                 const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
                   method: "POST",
                   headers: {
@@ -231,7 +321,7 @@ Deno.serve(async (req) => {
                   },
                   body: JSON.stringify({
                     owner_wallet: ownerWallet,
-                    workflow_id: stableWorkflowId,
+                    workflow_id: transferScopedWorkflowId,
                     asset,
                     amount_base_units: amountBaseUnits,
                     destination: requestedDestination,
@@ -256,21 +346,36 @@ Deno.serve(async (req) => {
                     executionMode,
                     payload,
                   });
+                  blockStep(stepIndex);
                 } else if (!response.ok || !result.ok) {
+                  const vaultError = String(result.error || "");
+                  const vaultNoteMap: Record<string, string> = {
+                    "Operational kill switch: vault execution is paused on the server.":
+                      "Kill switch operativo: la ejecución de la bóveda está en pausa en el servidor.",
+                    "Supported assets: SOL, USDC, JUP, BONK.":
+                      "Activos compatibles: SOL, USDC, JUP, BONK.",
+                  };
+                  const rawNote = typeof result.note === "string" ? result.note : "";
+                  const mappedNote =
+                    vaultError === "asset_mint_mismatch"
+                      ? "La bóveda autoriza otro activo. Ábrela, selecciona el activo del workflow, guarda los límites y vuelve a activar el cron."
+                      : vaultNoteMap[rawNote] || rawNote || undefined;
                   logs.push({
                     step: "send_transaction",
                     executed: false,
                     reason: "vault_execution_failed",
                     status: response.status,
-                    error: result.error || "execute-vault failed",
-                    note: result.error === "asset_mint_mismatch"
-                      ? "La bóveda autoriza otro activo. Ábrela, selecciona el activo del workflow, guarda los límites y vuelve a activar el cron."
-                      : result.note || undefined,
+                    error: vaultError || "execute-vault failed",
+                    note: mappedNote,
                     executionMode,
                     payload,
                   });
+                  blockStep(stepIndex);
                 } else {
                   vaultTransferExecuted = true;
+                  if (typeof result.signature === "string" && result.signature.trim()) {
+                    lastExecutedTx = { index: stepIndex, signature: result.signature.trim() };
+                  }
                   logs.push({
                     step: "send_transaction",
                     executed: true,
@@ -301,20 +406,159 @@ Deno.serve(async (req) => {
                 step: "send_transaction",
                 simulated: true,
                 payload,
-                note: "Transaction simulated — wallet signing pending integration.",
+                note: "Transacción simulada — la firma de la wallet aún no está integrada.",
               });
             }
           } else if (step.type === "swap") {
-            const payload = { from: step.params.from, to: step.params.to, amount: step.params.amount };
+            const fromAsset = String(step.params.from || "USDC").toUpperCase();
+            const toAsset = String(step.params.to || "SOL").toUpperCase();
+            const payload = { from: fromAsset, to: toAsset, amount: step.params.amount };
             if (financialAutomation) {
-              logs.push({
-                step: "swap",
-                skipped: true,
-                reason: "vault_swap_not_implemented",
-                executionMode,
-                payload,
-                note: "La ruta DCA/swap de la bóveda todavía no está implementada.",
-              });
+              // Optional extra price gate. Usually the Price Monitor trigger already handled this.
+              const priceAsset = String(step.params.priceAsset || "").trim().toUpperCase();
+              const priceCondition = String(step.params.priceCondition || "").trim();
+              const rawThreshold = step.params.priceThreshold;
+              const hasPriceGate =
+                priceAsset !== "" &&
+                (priceCondition === "above" || priceCondition === "below") &&
+                rawThreshold !== "" &&
+                rawThreshold !== null &&
+                rawThreshold !== undefined &&
+                Number.isFinite(Number(rawThreshold));
+
+              let priceOk = true;
+              let currentPrice: number | null = null;
+              let priceThreshold: number | null = null;
+              if (hasPriceGate) {
+                priceThreshold = Number(rawThreshold);
+                const priceSnapshot = await getPriceData(priceAsset);
+                currentPrice = priceSnapshot.price;
+                priceOk =
+                  currentPrice !== null && priceThreshold !== null
+                    ? priceCondition === "above"
+                      ? currentPrice > priceThreshold
+                      : currentPrice < priceThreshold
+                    : false;
+                logs.push({
+                  step: "swap_price_check",
+                  asset: priceAsset,
+                  price: currentPrice,
+                  condition: priceCondition,
+                  threshold: priceThreshold,
+                  passed: priceOk,
+                });
+              }
+
+              if (!priceOk) {
+                logs.push({
+                  step: "swap",
+                  skipped: true,
+                  reason: "price_condition_not_met",
+                  executionMode,
+                  payload,
+                  note: `No se ejecutó: ${priceAsset} ${priceCondition} ${priceThreshold ?? "?"} (precio actual: ${currentPrice ?? "n/d"}).`,
+                });
+              } else {
+                const asset = normalizeVaultAsset(fromAsset);
+                const nodeKey = String(step.params.vaultNodeKey || "").trim();
+                const scopedWorkflowId = vaultScopeId(stableWorkflowId, nodeKey);
+                let amountBaseUnits: number | null = null;
+                let assetError: string | null = null;
+                if (!asset) {
+                  assetError = "Activo de origen no soportado por la bóveda. Usa SOL, USDC, JUP o BONK.";
+                } else if (!isAssetSupportedOnCluster(asset, cluster)) {
+                  assetError = `${asset} no tiene un mint SPL válido en ${cluster}.`;
+                } else {
+                  try { amountBaseUnits = assetToBaseUnits(asset, step.params.amount); }
+                  catch (e) { assetError = e instanceof Error ? e.message : "Monto inválido"; }
+                }
+
+                if (!vaultExecutionEnabled) {
+                  logs.push({ step: "swap", skipped: true, reason: "vault_execution_disabled", executionMode, payload, note: "El ejecutor de la bóveda está pausado en el servidor (kill switch)." });
+                  blockStep(stepIndex);
+                } else if (!ownerWallet || !scopedWorkflowId) {
+                  logs.push({ step: "swap", skipped: true, reason: "owner_or_workflow_missing", executionMode, payload, note: "No se puede derivar la bóveda sin owner y workflow_id." });
+                  blockStep(stepIndex);
+                } else if (assetError) {
+                  logs.push({ step: "swap", skipped: true, reason: "unsupported_asset", executionMode, payload, note: assetError });
+                  blockStep(stepIndex);
+                } else if (amountBaseUnits === null || !Number.isSafeInteger(amountBaseUnits) || amountBaseUnits <= 0) {
+                  logs.push({ step: "swap", skipped: true, reason: "invalid_amount", executionMode, payload, note: "El monto debe ser un número positivo." });
+                  blockStep(stepIndex);
+                } else if (!String(step.params.to || "").trim()) {
+                  logs.push({ step: "swap", skipped: true, reason: "swap_target_required", executionMode, payload, note: "El nodo Swap no tiene activo de destino." });
+                  blockStep(stepIndex);
+                } else if (!supabaseUrl || !serviceKey) {
+                  logs.push({ step: "swap", skipped: true, reason: "vault_server_not_configured", executionMode, payload });
+                  blockStep(stepIndex);
+                } else {
+                  const targetAsset = String(step.params.to || "").trim().toUpperCase();
+                  const slippagePct = Number(step.params.slippage ?? 1);
+                  const slippageBps = Number.isFinite(slippagePct)
+                    ? Math.max(1, Math.min(5000, Math.round(slippagePct * 100)))
+                    : 100;
+                  const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Authorization: `Bearer ${serviceKey}` },
+                    body: JSON.stringify({
+                      action: "swap",
+                      owner_wallet: ownerWallet,
+                      workflow_id: scopedWorkflowId,
+                      asset,
+                      to: targetAsset,
+                      amount_base_units: amountBaseUnits,
+                      slippage_bps: slippageBps,
+                      // destination omitted: use policy destination (owner wallet for swap vault)
+                    }),
+                  });
+                  const result = await response.json().catch(() => ({}));
+                  const minIntervalPending = response.status === 429 && /minimum interval/i.test(String(result.error || ""));
+                  if (minIntervalPending) {
+                    logs.push({ step: "swap", skipped: true, reason: "vault_min_interval", status: response.status, executionMode, payload, note: "La bóveda aún está dentro de su intervalo mínimo. Se reintentará en el próximo ciclo." });
+                  } else if (!response.ok || !result.ok) {
+                    logs.push({
+                      step: "swap",
+                      executed: false,
+                      reason: result.code || "vault_swap_failed",
+                      status: response.status,
+                      error: String(result.error || "execute-vault failed"),
+                      detail: typeof result.detail === "string" ? result.detail : undefined,
+                      executionMode,
+                      payload,
+                      note: typeof result.note === "string" ? result.note : undefined,
+                    });
+                    blockStep(stepIndex);
+                  } else {
+                    vaultTransferExecuted = true;
+                    if (typeof result.signature === "string" && result.signature.trim()) {
+                      lastExecutedTx = { index: stepIndex, signature: result.signature.trim() };
+                    }
+                    logs.push({
+                      step: "swap",
+                      executed: true,
+                      mode: "vault_swap",
+                      provider: result.provider || "raydium",
+                      signature: result.signature,
+                      policy: result.policy,
+                      vault: result.vault,
+                      destination: result.destination,
+                      asset,
+                      to: result.to || targetAsset,
+                      input_mint: result.input_mint,
+                      output_mint: result.output_mint,
+                      amount_in_base_units: result.amount_in_base_units ?? result.amount_base_units,
+                      amount_base_units: result.amount_base_units,
+                      expected_amount_out: result.expected_amount_out,
+                      min_amount_out: result.min_amount_out,
+                      executionMode,
+                      payload,
+                      note: hasPriceGate
+                        ? `Precio ${priceAsset}=${currentPrice} cumplió condición (${priceCondition} ${priceThreshold}). Se ejecutó un swap real de ${asset} → ${result.to || targetAsset} desde la bóveda vía Raydium.`
+                        : `Se ejecutó un swap real de ${asset} → ${result.to || targetAsset} desde la bóveda vía Raydium.`,
+                    });
+                  }
+                }
+              }
             } else if (notifyOnly) {
               logs.push({
                 step: "swap",
@@ -329,24 +573,35 @@ Deno.serve(async (req) => {
                 step: "swap",
                 simulated: true,
                 payload,
-                note: "Swap simulated — wallet signing pending integration.",
+                note: "Swap simulado — la firma de la wallet aún no está integrada.",
               });
             }
           } else if (step.type === "send_alert") {
+            // Only an immediately preceding successful wallet transfer has a
+            // real signature to link. Skipped/failed transfers expose nothing.
+            const txContext: Record<string, unknown> = {};
+            if (lastExecutedTx && stepIndex === lastExecutedTx.index + 1) {
+              const txUrl = solanaExplorerTxUrl(lastExecutedTx.signature, cluster);
+              txContext.txUrl = txUrl;
+              txContext.explorerUrl = txUrl;
+              txContext.txSignature = lastExecutedTx.signature;
+            }
             const variables = {
               ...triggerData,
+              ...txContext,
               trigger: triggerData,
               workflow: workflow.name,
             };
             const alert = await deliverAlert({
               channel: step.params.channel || "app",
               title: step.params.title,
-              message: step.params.message || "Trigger fired!",
+              message: step.params.message || "¡Disparador activado!",
               email: step.params.email,
               chatId: step.params.chatId,
               webhookUrl: step.params.webhookUrl,
               phone: step.params.phone,
               ownerWallet,
+              nodeId: step.params.nodeKey,
               variables,
               appendPriceContext: !financialAutomation,
             });
@@ -367,10 +622,10 @@ Deno.serve(async (req) => {
               const title = resolveAlertMessage(
                 String(step.params.title || "").trim() || "Alerta de Solana Workflow",
                 variables,
-                { appendPriceContext: false },
+                { appendPriceContext: false, appendTransactionContext: false },
               ).slice(0, 200);
               const message = resolveAlertMessage(
-                String(step.params.message || "Trigger fired!"),
+                String(step.params.message || "¡Disparador activado!"),
                 variables,
                 { appendPriceContext: !financialAutomation },
               ).slice(0, 4000);
@@ -414,13 +669,65 @@ Deno.serve(async (req) => {
           } else if (step.type === "dexscreener_lookup") {
             const data = await getDexPair(step.params.pairAddress);
             logs.push({ step: "dexscreener_lookup", pair: data?.pairs?.[0]?.baseToken });
+          } else if (step.type === "raydium_lookup") {
+            const poolId = String(step.params.poolId || "").trim();
+            const pool = await getRaydiumPool(cluster, poolId);
+            const symbolA = String(pool?.mintA?.symbol || "TOKEN_A");
+            const symbolB = String(pool?.mintB?.symbol || "TOKEN_B");
+            logs.push({
+              step: "raydium_lookup",
+              poolId,
+              pair: `${symbolA}/${symbolB}`,
+              price: raydiumPoolValue(pool, "price"),
+              tvl: raydiumPoolValue(pool, "tvl"),
+              volume24h: raydiumPoolValue(pool, "volume24h"),
+              fee24h: raydiumPoolValue(pool, "fee24h"),
+              apr: raydiumPoolValue(pool, "apr"),
+            });
+          } else if (step.type === "clmm_position") {
+            const positionId = String(step.params.positionId || "").trim();
+            const position = await getRaydiumPosition(cluster, positionId);
+            const info = position?.positionInfo;
+            const pool = position?.poolInfo;
+            const unclaimedUsd = Number(info?.unclaimedFee?.usdValue);
+            const threshold = Number(step.params.value);
+            const condition = String(step.params.condition || "above");
+            const metricValue = Number.isFinite(unclaimedUsd) ? unclaimedUsd : 0;
+            const passed = condition === "above" ? metricValue >= threshold : metricValue <= threshold;
+            logs.push({
+              step: "clmm_position",
+              positionId,
+              poolId: pool?.id,
+              pair: pool ? `${pool?.mintA?.symbol || "?"}/${pool?.mintB?.symbol || "?"}` : undefined,
+              inRange: typeof info?.inRange === "boolean" ? info.inRange : undefined,
+              unclaimedUsd: Number.isFinite(unclaimedUsd) ? unclaimedUsd : null,
+              usdValue: Number(info?.usdValue) || null,
+              condition,
+              threshold: Number.isFinite(threshold) ? threshold : null,
+              passed,
+            });
+          } else if (step.type === "harvest_rewards") {
+            const positionId = String(step.params.positionId || "").trim();
+            const position = await getRaydiumPosition(cluster, positionId);
+            const info = position?.positionInfo;
+            const unclaimedUsd = Number(info?.unclaimedFee?.usdValue);
+            logs.push({
+              step: "harvest_rewards",
+              positionId,
+              unclaimedUsd: Number.isFinite(unclaimedUsd) ? unclaimedUsd : null,
+              note:
+                "La cosecha real requiere una firma de la wallet dueña de la posición. " +
+                "Abre Raydium Portfolio para completarla.",
+              url: "https://raydium.io/portfolio",
+            });
           } else if (step.type === "ai_decision") {
-            logs.push({ step: "ai_decision", prompt: step.params.prompt, note: "Stub — wire to AI gateway." });
+            logs.push({ step: "ai_decision", prompt: step.params.prompt, note: "Pendiente: conectar con el gateway de IA." });
           } else {
             logs.push({ step: step.type, skipped: true });
           }
         } catch (e) {
-          logs.push({ step: step.type, error: String(e) });
+          logs.push({ step: step.type, stepIndex, error: String(e) });
+          blockStep(stepIndex);
         }
       }
     }
@@ -436,7 +743,7 @@ Deno.serve(async (req) => {
     if (vaultTransferExecuted && txSignature && sb && ownerWallet) {
       const transferLog = logs.find(
         (entry) =>
-          entry?.step === "send_transaction" &&
+          (entry?.step === "send_transaction" || entry?.step === "swap") &&
           entry?.executed === true,
       );
       const assetSymbol = normalizeVaultAsset(transferLog?.asset) || "SOL";
@@ -452,9 +759,7 @@ Deno.serve(async (req) => {
       const shortDestination = destination
         ? `${destination.slice(0, 4)}…${destination.slice(-4)}`
         : "la dirección configurada";
-      const cluster = Deno.env.get("SOLANA_CLUSTER") || "devnet";
-      const clusterQuery = cluster === "mainnet-beta" ? "" : `?cluster=${cluster}`;
-      const explorerUrl = `https://explorer.solana.com/tx/${txSignature}${clusterQuery}`;
+      const explorerUrl = solanaExplorerTxUrl(txSignature, cluster);
 
       const { error: transferNotificationError } = await sb
         .from("user_notifications")
@@ -494,6 +799,8 @@ Deno.serve(async (req) => {
           scheduledFor,
           vaultTransferExecuted,
           txSignature,
+          failedStepIndex,
+          stepFailed: failedStepIndex !== null,
         },
         execution_mode: executionMode,
         scheduled_for: scheduledFor || null,
@@ -501,7 +808,7 @@ Deno.serve(async (req) => {
       });
     }
 
-    return new Response(JSON.stringify({ triggered, triggerData, logs, txSignature }), {
+    return new Response(JSON.stringify({ triggered, triggerData, logs, txSignature, failedStepIndex }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e) {

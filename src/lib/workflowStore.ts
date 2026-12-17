@@ -3,8 +3,10 @@ import { nodesToWorkflow, workflowToNodes } from "./workflow";
 import {
   DEFAULT_EXECUTION_MODE,
   normalizeExecutionMode,
+  normalizeScheduleFrequency,
   scheduleToSeconds,
   type ExecutionMode,
+  type ScheduleFrequency,
 } from "./schedule";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -70,12 +72,12 @@ export function setOnchainMeta(meta: OnchainMeta) {
 }
 
 /** Forgets the on-chain reference when a brand-new workflow identity is created. */
-export function clearOnchainMeta() {
+export function clearOnchainMeta(workflowId?: string) {
   onchainMeta = {};
   if (typeof window !== "undefined") {
     try {
       const map = readOnchainMetaMap();
-      delete map[getWorkflowId()];
+      delete map[workflowId || getWorkflowId()];
       window.localStorage.setItem(ONCHAIN_META_KEY, JSON.stringify(map));
     } catch { }
   }
@@ -85,6 +87,22 @@ export function clearOnchainMeta() {
 export function subscribeOnchainMeta(listener: OnchainMetaListener) {
   onchainMetaListeners.add(listener);
   return () => { onchainMetaListeners.delete(listener); };
+}
+
+/**
+ * The vault PDA is derived from the workflow id, so its configuration must not
+ * open until the workflow has a published on-chain reference. Without one the
+ * vault would be unrecoverable after the session is lost.
+ */
+export function isVaultReady(): boolean {
+  return Boolean(String(getOnchainMeta().signature || "").trim());
+}
+
+export function subscribeVaultReady(listener: (ready: boolean) => void) {
+  const emit = () => listener(isVaultReady());
+  const unsubMeta = subscribeOnchainMeta(emit);
+  const unsubId = subscribeWorkflowId(emit);
+  return () => { unsubMeta(); unsubId(); };
 }
 
 export function subscribeWorkflow(l: Listener) {
@@ -126,20 +144,10 @@ function syncWorkflow() {
 const SETTINGS_KEY = "solflows_settings";
 export interface AppSettings {
   recipientWallet: string;
-  alertChannel: string;
-  alertEmail: string;
-  telegramChatId: string;
-  discordWebhookUrl: string;
-  whatsappPhone: string;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
   recipientWallet: "",
-  alertChannel: "app",
-  alertEmail: "",
-  telegramChatId: "",
-  discordWebhookUrl: "",
-  whatsappPhone: "",
 };
 
 export function getSettings(): AppSettings {
@@ -150,37 +158,32 @@ export function getSettings(): AppSettings {
   return { ...DEFAULT_SETTINGS };
 }
 
-export function saveSettings(s: AppSettings) {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, ...s }));
+export function saveSettings(s: Partial<AppSettings>) {
+  // Keep legacy keys in storage for older saved flows, but the UI only writes
+  // the settings it actually exposes (currently the recipient wallet).
+  localStorage.setItem(
+    SETTINGS_KEY,
+    JSON.stringify({ ...DEFAULT_SETTINGS, ...getSettings(), ...s }),
+  );
 }
 
 /* ── Global execution frequency ───────────────────────────── */
 const EXECUTION_FREQUENCY_KEY = "solflows_execution_frequency";
-export type ExecutionFrequency =
-  | "30s" | "1m" | "2m" | "5m" | "15m" | "30m" | "1h" | "6h" | "24h" | "manual";
+/** Kept as an alias for existing imports; cadence values live in schedule.ts. */
+export type ExecutionFrequency = ScheduleFrequency;
+const DEFAULT_EXECUTION_FREQUENCY: ScheduleFrequency = "15m";
 
-const EXECUTION_FREQUENCIES: ExecutionFrequency[] = [
-  "30s", "1m", "2m", "5m", "15m", "30m", "1h", "6h", "24h", "manual",
-];
-const DEFAULT_EXECUTION_FREQUENCY: ExecutionFrequency = "15m";
-
-type FrequencyListener = (value: ExecutionFrequency) => void;
+type FrequencyListener = (value: ScheduleFrequency) => void;
 const frequencyListeners = new Set<FrequencyListener>();
-let executionFrequency: ExecutionFrequency | null = null;
+let executionFrequency: ScheduleFrequency | null = null;
 
-function normalizeExecutionFrequency(value: unknown): ExecutionFrequency {
-  return EXECUTION_FREQUENCIES.includes(value as ExecutionFrequency)
-    ? (value as ExecutionFrequency)
-    : DEFAULT_EXECUTION_FREQUENCY;
-}
-
-export function getExecutionFrequency(): ExecutionFrequency {
+export function getExecutionFrequency(): ScheduleFrequency {
   if (executionFrequency) return executionFrequency;
   try {
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem(EXECUTION_FREQUENCY_KEY);
       if (saved) {
-        executionFrequency = normalizeExecutionFrequency(saved);
+        executionFrequency = normalizeScheduleFrequency(saved);
         return executionFrequency;
       }
     }
@@ -193,7 +196,7 @@ export function setExecutionFrequency(
   value: string,
   options: { sync?: boolean } = {},
 ) {
-  const next = normalizeExecutionFrequency(value);
+  const next = normalizeScheduleFrequency(value);
   executionFrequency = next;
   try {
     if (typeof window !== "undefined") {
@@ -282,6 +285,18 @@ export function getWorkflowId(): string {
 }
 
 export function setWorkflowId(value: string | null | undefined) {
+  // Capture the previous id before replacing it: clearing after the swap used
+  // to delete the meta of the NEW id and leave the old published one behind.
+  const previousId = currentWorkflowId || (() => {
+    try {
+      return typeof window !== "undefined"
+        ? localStorage.getItem(WORKFLOW_ID_KEY)
+        : null;
+    } catch {
+      return null;
+    }
+  })();
+
   currentWorkflowId = value?.trim() ? value : crypto.randomUUID();
   try {
     if (typeof window !== "undefined") {
@@ -289,16 +304,18 @@ export function setWorkflowId(value: string | null | undefined) {
     }
   } catch { }
   // A new identity cannot inherit the published reference of the previous one.
-  if (!value?.trim()) clearOnchainMeta();
+  if (!value?.trim()) clearOnchainMeta(previousId || undefined);
   workflowIdListeners.forEach((listener) => listener(currentWorkflowId!));
 }
 
 function withAutomationMeta(wf: Workflow): Workflow {
-  const schedule = wf.schedule || getExecutionFrequency();
+  const schedule = wf.schedule
+    ? normalizeScheduleFrequency(wf.schedule)
+    : getExecutionFrequency();
   return {
     ...wf,
     schedule,
-    scheduleSeconds: wf.scheduleSeconds ?? scheduleToSeconds(schedule),
+    scheduleSeconds: scheduleToSeconds(schedule),
     executionMode: wf.executionMode || getExecutionMode(),
     workflowId: wf.workflowId || getWorkflowId(),
   };
@@ -346,6 +363,32 @@ export function setErrorNodeId(id: string | null) {
 export function subscribeErrorNode(l: ErrorNodeListener) {
   errorNodeListeners.add(l);
   return () => errorNodeListeners.delete(l);
+}
+
+/* ── Just-saved confirmation ─────────────────── */
+type SavedNodeListener = (nodeId: string | null) => void;
+let savedNodeId: string | null = null;
+const savedNodeListeners = new Set<SavedNodeListener>();
+let savedNodeTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function getSavedNodeId() { return savedNodeId; }
+export function setSavedNodeId(id: string | null) {
+  savedNodeId = id;
+  savedNodeListeners.forEach((l) => l(savedNodeId));
+}
+export function subscribeSavedNode(l: SavedNodeListener) {
+  savedNodeListeners.add(l);
+  return () => savedNodeListeners.delete(l);
+}
+
+/** One-shot green pulse on the node whose settings were just saved. */
+export function flashSavedNode(id: string) {
+  if (savedNodeTimer) clearTimeout(savedNodeTimer);
+  setSavedNodeId(id);
+  savedNodeTimer = setTimeout(() => {
+    setSavedNodeId(null);
+    savedNodeTimer = undefined;
+  }, 1400);
 }
 
 type AnimatingLineListener = (index: number) => void;

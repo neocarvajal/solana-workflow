@@ -98,4 +98,30 @@ pub mod solana_flows_vault {
     ) -> Result<()> {
         crate::instructions::execute_transfer_spl::handle_execute_transfer_spl(ctx, amount)
     }
+
+    /// Moves an SPL asset held by the vault through an allowlisted Raydium
+    /// router and forwards the resulting asset to the policy destination.
+    ///
+    /// The route itself is built off-chain by the Raydium Trade API and passed
+    /// as forward-only CPI instructions. The program enforces the same policy
+    /// caps as `execute_transfer_*`, snapshots the vault balance before/after,
+    /// and only lets the vault PDA sign — so the writer of the route can never
+    /// redirect the vault or drain more than `amount_in`.
+    pub fn execute_swap(
+        ctx: Context<ExecuteSwap>,
+        amount_in: u64,
+        min_amount_out: u64,
+        input_is_native: bool,
+        output_is_native: bool,
+        cpis: Vec<SwapCpi>,
+    ) -> Result<()> {
+        crate::instructions::execute_swap::handle_execute_swap(
+            ctx,
+            amount_in,
+            min_amount_out,
+            input_is_native,
+            output_is_native,
+            cpis,
+        )
+    }
 }

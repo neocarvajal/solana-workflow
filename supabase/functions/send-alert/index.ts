@@ -14,7 +14,15 @@ Deno.serve(async (req) => {
   }
 
   if (req.method === "GET") {
-    return json({ ok: true, channels: alertChannelHealth() });
+    try {
+      const url = new URL(req.url);
+      const ownerWallet = url.searchParams.get("ownerWallet") || undefined;
+      const nodeId = url.searchParams.get("nodeId") || undefined;
+      return json({ ok: true, channels: await alertChannelHealth(ownerWallet, nodeId) });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "No se pudo consultar el estado.";
+      return json({ ok: false, error: message }, 500);
+    }
   }
 
   if (req.method !== "POST") {

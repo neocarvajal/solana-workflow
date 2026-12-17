@@ -1,7 +1,7 @@
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import NodeSettingsModal from "./NodeSettingsModal";
-import { Plus, Sparkles, Search, Zap, Wrench, X } from "lucide-react";
+import { Plus, Sparkles, Search, Zap, Wrench, X, ZoomIn, ZoomOut } from "lucide-react";
 import DraggableNode from "./DraggableNode";
 import type { FlowNode, ModuleDef } from "@/lib/workflow";
 import { STEP_MODULES, ALL_MODULES } from "@/lib/workflow";
@@ -10,6 +10,7 @@ import {
   getCanvasScale, setCanvasScale, subscribeScale,
   subscribeRunningNode, subscribeAnimatingLine,
   subscribeErrorNode, getErrorNodeId, setErrorNodeId,
+  subscribeSavedNode, getSavedNodeId, flashSavedNode,
   getExecutionMode, subscribeExecutionMode,
   getWorkflowId, subscribeWorkflowId,
 } from "@/lib/workflowStore";
@@ -33,8 +34,10 @@ const DraggableCanvas: React.FC = () => {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [insertIndex, setInsertIndex] = useState<number>(0);
   const [search, setSearch] = useState("");
+  const [pickerCategory, setPickerCategory] = useState<"all" | "ai" | "triggers" | "actions">("all");
   const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
   const [errorNodeId, setErrorNodeIdState] = useState<string | null>(getErrorNodeId());
+  const [savedNodeId, setSavedNodeIdState] = useState<string | null>(getSavedNodeId());
   const [animatingLineIndex, setAnimatingLineIndex] = useState<number>(-1);
   const [executionMode, setExecutionMode] = useState(getExecutionMode);
   const [vaultConfigured, setVaultConfigured] = useState<boolean | null>(null);
@@ -60,6 +63,7 @@ const DraggableCanvas: React.FC = () => {
     const unsubScale = subscribeScale((s) => setScale(s));
     const unsubRunning = subscribeRunningNode((id) => setRunningNodeId(id));
     const unsubError = subscribeErrorNode((id) => setErrorNodeIdState(id));
+    const unsubSaved = subscribeSavedNode((id) => setSavedNodeIdState(id));
     const unsubAnimating = subscribeAnimatingLine((idx) => setAnimatingLineIndex(idx));
     const unsubExecutionMode = subscribeExecutionMode(setExecutionMode);
     return () => {
@@ -67,6 +71,7 @@ const DraggableCanvas: React.FC = () => {
       unsubScale();
       unsubRunning();
       unsubError();
+      unsubSaved();
       unsubAnimating();
       unsubExecutionMode();
     };
@@ -263,6 +268,7 @@ const DraggableCanvas: React.FC = () => {
   const openPicker = (index: number) => {
     setInsertIndex(index);
     setSearch("");
+    setPickerCategory(nodes.length === 0 ? "all" : "actions");
     setPickerOpen(true);
   };
 
@@ -283,6 +289,12 @@ const DraggableCanvas: React.FC = () => {
     }
 
     const newNodeParams = { ...mod.defaultParams };
+    if (mod.type === "send_alert") {
+      newNodeParams.nodeKey =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `alert-${Date.now()}`;
+    }
     if (mod.type === "send_transaction") {
       const { getSettings } = require("@/lib/workflowStore");
       const settings = getSettings();
@@ -312,9 +324,21 @@ const DraggableCanvas: React.FC = () => {
     setPickerOpen(false);
   };
 
-  const filtered = (nodes.length === 0 ? ALL_MODULES : STEP_MODULES).filter(
-    (a) => a.name.toLowerCase().includes(search.toLowerCase())
-  );
+  const baseModules = nodes.length === 0 ? ALL_MODULES : STEP_MODULES;
+  const filtered = baseModules.filter((m) => {
+    const q = search.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      m.name.toLowerCase().includes(q) ||
+      (m.description || "").toLowerCase().includes(q) ||
+      m.type.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (pickerCategory === "all") return true;
+    if (pickerCategory === "triggers") return m.kind === "trigger";
+    if (pickerCategory === "actions") return m.kind === "step" && m.type !== "ai_decision";
+    if (pickerCategory === "ai") return m.type === "ai_decision";
+    return true;
+  });
 
   /* ── SVG connections ───────────────────────── */
   const renderConnections = () => {
@@ -440,6 +464,7 @@ const DraggableCanvas: React.FC = () => {
               scale={scale}
               isActive={runningNodeId === node.id && errorNodeId !== node.id}
               hasError={errorNodeId === node.id}
+              justSaved={savedNodeId === node.id}
               vaultRequired={vaultRequiredFor(node)}
               onDrag={onNodeDrag}
               onDoubleClick={onNodeDoubleClick}
@@ -465,6 +490,30 @@ const DraggableCanvas: React.FC = () => {
         </div>
       </div>
 
+      {/* Mobile zoom controls float at the bottom-right of the canvas so the
+          bottom toolbar stays compact. */}
+      <div className="absolute bottom-3 right-3 z-10 flex items-center gap-1 rounded-full border border-border/60 bg-background/90 p-1 shadow-lg backdrop-blur-sm lg:hidden">
+        <button
+          type="button"
+          onClick={() => setCanvasScale(scale - 0.1)}
+          className="flex h-9 w-9 items-center justify-center rounded-full text-foreground transition-colors hover:bg-muted"
+          title="Alejar"
+          aria-label="Alejar"
+        >
+          <ZoomOut className="h-4 w-4" />
+        </button>
+        <span className="w-10 text-center font-mono text-[11px]">{Math.round(scale * 100)}%</span>
+        <button
+          type="button"
+          onClick={() => setCanvasScale(scale + 0.1)}
+          className="flex h-9 w-9 items-center justify-center rounded-full text-foreground transition-colors hover:bg-muted"
+          title="Acercar"
+          aria-label="Acercar"
+        >
+          <ZoomIn className="h-4 w-4" />
+        </button>
+      </div>
+
       {settingsNode && (
         <NodeSettingsModal
           node={settingsNode}
@@ -473,6 +522,7 @@ const DraggableCanvas: React.FC = () => {
             const list = getFlowNodes().map((n) => (n.id === updatedNode.id ? updatedNode : n));
             setFlowNodes(list);
             if (getErrorNodeId() === updatedNode.id) setErrorNodeId(null);
+            flashSavedNode(updatedNode.id);
             closeSettings();
           }}
           onDelete={(id) => {
@@ -487,7 +537,6 @@ const DraggableCanvas: React.FC = () => {
       {pickerOpen && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-2 backdrop-blur-sm sm:items-center sm:p-4"
-          onClick={() => setPickerOpen(false)}
         >
           <div
             className="flex max-h-[88dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-border/60 bg-card shadow-2xl sm:max-h-[80vh] sm:flex-row"
@@ -497,17 +546,34 @@ const DraggableCanvas: React.FC = () => {
             aria-label="Añadir módulo"
           >
             <div className="hidden w-40 shrink-0 flex-col gap-1 border-r border-border/40 bg-muted/30 p-3 sm:flex md:w-48">
-              <button className="flex min-h-10 items-center gap-2 rounded-lg bg-primary/10 px-3 py-2 text-sm font-medium text-primary">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("all")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "all" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <span className="grid place-items-center w-5 h-5">▦</span>
                 All modules
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("ai")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "ai" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Sparkles className="h-4 w-4" /> AI modules
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("triggers")}
+                disabled={nodes.length > 0}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${pickerCategory === "triggers" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Zap className="h-4 w-4" /> Triggers
               </button>
-              <button className="flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm hover:bg-muted transition-colors">
+              <button
+                type="button"
+                onClick={() => setPickerCategory("actions")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "actions" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
                 <Wrench className="h-4 w-4" /> Actions
               </button>
             </div>
@@ -525,9 +591,10 @@ const DraggableCanvas: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setPickerOpen(false)}
-                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted sm:hidden"
+                  onClick={() => { setPickerOpen(false); setSearch(""); }}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                   aria-label="Cerrar"
+                  title="Cerrar"
                 >
                   <X className="h-5 w-5" />
                 </button>

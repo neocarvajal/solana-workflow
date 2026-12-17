@@ -1,3 +1,5 @@
+import { createClient } from "npm:@supabase/supabase-js@2";
+
 export type AlertChannel = "app" | "telegram" | "discord" | "email" | "whatsapp";
 
 export interface AlertPayload {
@@ -9,6 +11,8 @@ export interface AlertPayload {
   webhookUrl?: string;
   phone?: string;
   ownerWallet?: string;
+  /** Stable identifier of the Alert node that owns this delivery. */
+  nodeId?: string;
   /** Trigger data used to resolve {{price}}, {{asset}}, etc. */
   variables?: Record<string, unknown>;
   /** Set to false when the price that fired the trigger is not useful context. */
@@ -31,6 +35,160 @@ const DISCORD_HOSTS = new Set(["discord.com", "discordapp.com", "ptb.discord.com
 
 const env = (name: string) => (Deno.env.get(name) || "").trim();
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+
+const EMAIL_PROVIDER_LABELS: Record<string, string> = {
+  resend: "Resend",
+  sendgrid: "SendGrid",
+  postmark: "Postmark",
+};
+const EMAIL_PROVIDER_IDS = new Set(Object.keys(EMAIL_PROVIDER_LABELS));
+
+type EmailProviderConfig = {
+  provider: string;
+  api_key: string;
+  from_email: string;
+};
+
+type EmailProviderStatus = {
+  provider: string;
+  from_email: string;
+  configured: boolean;
+  updated_at?: string;
+};
+
+type TelegramConfig = {
+  bot_token: string;
+  chat_id: string;
+};
+
+type TelegramStatus = {
+  chat_id: string;
+  configured: boolean;
+  updated_at?: string;
+};
+
+function emailProviderId(value: unknown): string {
+  const id = text(value).toLowerCase();
+  return EMAIL_PROVIDER_IDS.has(id) ? id : "resend";
+}
+
+function emailProviderLabel(value: unknown): string {
+  return EMAIL_PROVIDER_LABELS[emailProviderId(value)];
+}
+
+function parseFromAddress(value: string): { email: string; name: string } {
+  const match = value.match(/^(.*?)<([^>]+)>$/);
+  if (!match) return { email: value.trim(), name: "" };
+  return {
+    email: match[2].trim(),
+    name: match[1].trim().replace(/^"|"$/g, ""),
+  };
+}
+
+function emailProviderError(response: Response): string {
+  const status = response.status ? ` (HTTP ${response.status})` : "";
+  return `El proveedor de email no aceptó el mensaje${status}. Revisa la configuración en el nodo.`;
+}
+
+function supabaseAdmin() {
+  const url = env("SUPABASE_URL") || env("NEXT_PUBLIC_SUPABASE_URL");
+  const key = env("SUPABASE_SERVICE_ROLE_KEY") || env("SUPABASE_SECRET_KEY");
+  if (!url || !key) return null;
+  return createClient(url, key, { auth: { persistSession: false } });
+}
+
+async function readEmailConfig(
+  ownerWallet: string,
+  nodeId: string,
+): Promise<EmailProviderConfig | null> {
+  if (!ownerWallet || !nodeId) return null;
+  const sb = supabaseAdmin();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.rpc("get_alert_provider_config", {
+      p_owner_wallet: ownerWallet,
+      p_node_id: nodeId,
+    });
+    if (error) {
+      console.error("alert provider config:", error.message);
+      return null;
+    }
+    const row = (data as EmailProviderConfig[] | null)?.[0];
+    return row?.api_key ? row : null;
+  } catch (error) {
+    console.error("alert provider config:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+async function readEmailStatus(
+  ownerWallet: string,
+  nodeId: string,
+): Promise<EmailProviderStatus | null> {
+  if (!ownerWallet || !nodeId) return null;
+  const sb = supabaseAdmin();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.rpc("get_alert_provider_status", {
+      p_owner_wallet: ownerWallet,
+      p_node_id: nodeId,
+    });
+    if (error) {
+      console.error("alert provider status:", error.message);
+      return null;
+    }
+    return (data as EmailProviderStatus[] | null)?.[0] ?? null;
+  } catch (error) {
+    console.error("alert provider status:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+async function readTelegramConfig(
+  ownerWallet: string,
+  nodeId: string,
+): Promise<TelegramConfig | null> {
+  if (!ownerWallet || !nodeId) return null;
+  const sb = supabaseAdmin();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.rpc("get_alert_telegram_config", {
+      p_owner_wallet: ownerWallet,
+      p_node_id: nodeId,
+    });
+    if (error) {
+      console.error("telegram config:", error.message);
+      return null;
+    }
+    return (data as TelegramConfig[] | null)?.[0] ?? null;
+  } catch (error) {
+    console.error("telegram config:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+async function readTelegramStatus(
+  ownerWallet: string,
+  nodeId: string,
+): Promise<TelegramStatus | null> {
+  if (!ownerWallet || !nodeId) return null;
+  const sb = supabaseAdmin();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb.rpc("get_alert_telegram_status", {
+      p_owner_wallet: ownerWallet,
+      p_node_id: nodeId,
+    });
+    if (error) {
+      console.error("telegram status:", error.message);
+      return null;
+    }
+    return (data as TelegramStatus[] | null)?.[0] ?? null;
+  } catch (error) {
+    console.error("telegram status:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -94,7 +252,7 @@ function formatAlertValue(key: string, value: unknown, variables: Record<string,
 export function resolveAlertMessage(
   template: string,
   variables?: Record<string, unknown>,
-  options?: { appendPriceContext?: boolean },
+  options?: { appendPriceContext?: boolean; appendTransactionContext?: boolean },
 ): string {
   const input = String(template || "");
   const source = asRecord(variables);
@@ -106,11 +264,19 @@ export function resolveAlertMessage(
     timestamp: source.timestamp ?? new Date().toISOString(),
   };
 
-  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (token, path: string) => {
+  let resolved = input.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_token, path: string) => {
     const value = getPath(flat, path);
-    if (value === undefined || value === null || value === "") return token;
+    if (value === undefined || value === null || value === "") return "";
     return formatAlertValue(path, value, flat);
   });
+
+  // Limpia placeholders no resueltos y espacios sobrantes.
+  resolved = resolved
+    .replace(/\{\{\s*[\w.]+\s*\}\}/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .trim();
 
   if (options?.appendPriceContext !== false && input.trim()) {
     const rawPrice = flat.price;
@@ -134,6 +300,19 @@ export function resolveAlertMessage(
         resolved = `${resolved}\n\n${asset}: ${priceText}${changeText}`;
       }
     }
+  }
+
+  // When an Alert follows a successful wallet transfer, run-workflow passes
+  // the explorer URL. Include the link even if the template doesn't name it.
+  const rawTxUrl = flat.txUrl ?? flat.explorerUrl ?? flat.transactionUrl;
+  const txUrl = typeof rawTxUrl === "string" ? rawTxUrl.trim() : "";
+  if (
+    options?.appendTransactionContext !== false &&
+    txUrl &&
+    input.trim() &&
+    !resolved.includes(txUrl)
+  ) {
+    resolved = `${resolved}\n\nVer transacción: ${txUrl}`;
   }
 
   return resolved.trim();
@@ -206,13 +385,14 @@ async function sendTelegram(
   body: string,
   fetchImpl: typeof fetch,
 ): Promise<AlertResult> {
-  const token = env("TELEGRAM_BOT_TOKEN");
-  const chatId = text(payload.chatId) || env("TELEGRAM_CHAT_ID");
+  const saved = await readTelegramConfig(text(payload.ownerWallet), text(payload.nodeId));
+  const token = text(saved?.bot_token);
+  const chatId = text(saved?.chat_id) || text(payload.chatId);
 
   if (!token) {
     return fail(
       "telegram",
-      "Falta configurar TELEGRAM_BOT_TOKEN en Supabase Secrets.",
+      "Configura el bot de Telegram en este nodo antes de enviar alertas.",
       503,
       "telegram",
     );
@@ -220,7 +400,7 @@ async function sendTelegram(
   if (!chatId) {
     return fail(
       "telegram",
-      "Falta el Chat ID de Telegram. Configúralo en el nodo o en Ajustes.",
+      "Falta el Chat ID de Telegram. Configúralo en este nodo.",
       400,
       "telegram",
     );
@@ -247,9 +427,34 @@ async function sendTelegram(
   }
 
   if (!response.ok || data?.ok === false) {
+    const description = text(data?.description) || `HTTP ${response.status}`;
+    if (/can't send messages to the bot/i.test(description)) {
+      return fail(
+        "telegram",
+        "Ese Chat ID pertenece a un bot. Usa tu ID de usuario o @tu_canal.",
+        400,
+        "telegram",
+      );
+    }
+    if (/chat not found/i.test(description)) {
+      return fail(
+        "telegram",
+        "No encontré ese chat. Envía /start a tu bot y vuelve a guardar el Chat ID.",
+        400,
+        "telegram",
+      );
+    }
+    if (/blocked by the user/i.test(description)) {
+      return fail(
+        "telegram",
+        "El bot está bloqueado por ese usuario. Desbloquéalo y vuelve a intentar.",
+        400,
+        "telegram",
+      );
+    }
     return fail(
       "telegram",
-      `Telegram rechazó el mensaje: ${data?.description || `HTTP ${response.status}`}`,
+      `Telegram rechazó el mensaje: ${description}`,
       502,
       "telegram",
     );
@@ -268,7 +473,7 @@ async function sendDiscord(
   if (!rawUrl) {
     return fail(
       "discord",
-      "Falta el webhook de Discord. Configúralo en el nodo o en Ajustes.",
+      "Falta el webhook de Discord. Configúralo en el nodo.",
       503,
       "discord",
     );
@@ -322,66 +527,104 @@ async function sendEmail(
   body: string,
   fetchImpl: typeof fetch,
 ): Promise<AlertResult> {
-  const apiKey = env("RESEND_API_KEY");
-  const from = env("ALERT_FROM_EMAIL") || env("RESEND_FROM_EMAIL");
-  const to = text(payload.email) || env("ALERT_EMAIL_TO");
+  const saved = await readEmailConfig(text(payload.ownerWallet), text(payload.nodeId));
+  const provider = emailProviderId(saved?.provider || "resend");
+  const label = emailProviderLabel(provider);
+  const apiKey = text(saved?.api_key);
+  const fromRaw = text(saved?.from_email);
+  const from = parseFromAddress(fromRaw);
+  const to = text(payload.email);
 
   if (!apiKey) {
     return fail(
       "email",
-      "Falta configurar RESEND_API_KEY en Supabase Secrets.",
+      `Configura ${label} en este nodo antes de enviar alertas.`,
       503,
-      "resend",
+      provider,
     );
   }
-  if (!from) {
+  if (!from.email) {
     return fail(
       "email",
-      "Falta configurar ALERT_FROM_EMAIL en Supabase Secrets.",
+      "Configura el remitente de email en este nodo antes de enviar alertas.",
       503,
-      "resend",
+      provider,
     );
+  }
+  if (!EMAIL_RE.test(from.email)) {
+    return fail("email", "El remitente configurado en este nodo no es válido.", 400, provider);
   }
   if (!to) {
     return fail(
       "email",
-      "Falta el email destinatario. Configúralo en el nodo o en Ajustes.",
+      "Configura un email destinatario válido en el nodo.",
       400,
-      "resend",
+      provider,
     );
   }
   if (!EMAIL_RE.test(to)) {
-    return fail("email", "El email destinatario no es válido.", 400, "resend");
+    return fail("email", "El email destinatario no es válido.", 400, provider);
   }
 
   const subject = (title || "Alerta de Solana Workflow").slice(0, MAX_TITLE_LENGTH);
   const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#0b0b12;color:#f5f5f5;font-family:system-ui,-apple-system,'Segoe UI',sans-serif"><div style="max-width:560px;margin:0 auto;background:#15151f;border:1px solid #2a2a3a;border-radius:16px;padding:24px"><h1 style="margin:0 0 16px;font-size:20px;color:#ffffff">${escapeHtml(subject)}</h1><p style="margin:0;white-space:pre-wrap;line-height:1.6;color:#d4d4e0">${escapeHtml(body)}</p><p style="margin:24px 0 0;font-size:12px;color:#8b8b9e">Enviado por Solana Workflow</p></div></body></html>`;
 
-  const response = await fetchImpl("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      from,
-      to: [to],
-      subject,
-      text: body,
-      html,
-    }),
-  });
+  let response: Response;
 
-  if (!response.ok) {
-    return fail(
-      "email",
-      `El proveedor de email rechazó el mensaje: ${await providerError(response, "Error de Resend")}`,
-      502,
-      "resend",
-    );
+  if (provider === "sendgrid") {
+    response = await fetchImpl("https://api.sendgrid.com/v3/mail/send", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        personalizations: [{ to: [{ email: to }] }],
+        from: { email: from.email, ...(from.name ? { name: from.name } : {}) },
+        subject,
+        content: [
+          { type: "text/plain", value: body },
+          { type: "text/html", value: html },
+        ],
+      }),
+    });
+  } else if (provider === "postmark") {
+    response = await fetchImpl("https://api.postmarkapp.com/email", {
+      method: "POST",
+      headers: {
+        "X-Postmark-Server-Token": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        From: fromRaw,
+        To: to,
+        Subject: subject,
+        TextBody: body,
+        HtmlBody: html,
+      }),
+    });
+  } else {
+    response = await fetchImpl("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: fromRaw,
+        to: [to],
+        subject,
+        text: body,
+        html,
+      }),
+    });
   }
 
-  return success("email", "resend", `Alerta enviada por email a ${to}.`, response.status);
+  if (!response.ok) {
+    return fail("email", emailProviderError(response), 502, provider);
+  }
+
+  return success("email", provider, `Alerta enviada por email a ${to}.`, response.status);
 }
 
 async function sendWhatsApp(
@@ -393,7 +636,7 @@ async function sendWhatsApp(
   if (!rawPhone) {
     return fail(
       "whatsapp",
-      "Falta el número de WhatsApp. Configúralo en el nodo o en Ajustes.",
+      "Falta el número de WhatsApp. Configúralo en el nodo.",
       400,
       "whatsapp",
     );
@@ -509,7 +752,7 @@ async function sendWhatsApp(
 
   return fail(
     "whatsapp",
-    "Falta configurar WhatsApp en Supabase Secrets: WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID (Meta) o TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN + TWILIO_WHATSAPP_FROM (Twilio).",
+    "Falta configurar WhatsApp en el servidor (Meta o Twilio).",
     503,
     "whatsapp",
   );
@@ -534,8 +777,11 @@ export async function deliverAlert(
 
   const title = resolveAlertMessage(text(payload?.title), variables, {
     appendPriceContext: false,
+    appendTransactionContext: false,
   }).slice(0, MAX_TITLE_LENGTH);
-  const body = composeText(title, message);
+  // Telegram sendMessage only has a text body. Older workflows still carry a
+  // title, so ignore it for this channel instead of prepending it to the text.
+  const body = channel === "telegram" ? message : composeText(title, message);
 
   switch (channel) {
     case "app":
@@ -553,17 +799,35 @@ export async function deliverAlert(
   }
 }
 
-export function alertChannelHealth() {
+export async function alertChannelHealth(ownerWallet?: string, nodeId?: string) {
   const metaWhatsApp = Boolean(env("WHATSAPP_ACCESS_TOKEN") && env("WHATSAPP_PHONE_NUMBER_ID"));
   const twilioWhatsApp = Boolean(
     env("TWILIO_ACCOUNT_SID") && env("TWILIO_AUTH_TOKEN") && env("TWILIO_WHATSAPP_FROM"),
   );
 
+  const status = ownerWallet && nodeId
+    ? await readEmailStatus(ownerWallet, nodeId)
+    : null;
+  const savedFrom = parseFromAddress(text(status?.from_email));
+  const savedReady = Boolean(
+    status?.configured && EMAIL_RE.test(savedFrom.email),
+  );
+
+  const telegramStatus = ownerWallet && nodeId
+    ? await readTelegramStatus(ownerWallet, nodeId)
+    : null;
+  const telegramReady = Boolean(
+    telegramStatus?.configured && text(telegramStatus?.chat_id),
+  );
+
   return {
     app: true,
-    telegram: Boolean(env("TELEGRAM_BOT_TOKEN")),
+    telegram: telegramReady,
+    telegramConfiguredInApp: Boolean(telegramStatus?.configured),
     discord: Boolean(env("DISCORD_WEBHOOK_URL")),
-    email: Boolean(env("RESEND_API_KEY") && (env("ALERT_FROM_EMAIL") || env("RESEND_FROM_EMAIL"))),
+    email: savedReady,
+    emailProvider: status ? emailProviderId(status.provider) : null,
+    emailConfiguredInApp: Boolean(status?.configured),
     whatsapp: metaWhatsApp || twilioWhatsApp,
     whatsappProvider: metaWhatsApp ? "meta" : twilioWhatsApp ? "twilio" : null,
     whatsappTemplate: Boolean(env("WHATSAPP_TEMPLATE_NAME")),

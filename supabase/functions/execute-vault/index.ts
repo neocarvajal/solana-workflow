@@ -1,13 +1,21 @@
 import { Buffer } from "node:buffer";
 import {
+  ComputeBudgetProgram,
   Connection,
   PublicKey,
   Transaction,
+  TransactionMessage,
+  TransactionInstruction,
+  VersionedTransaction,
   sendAndConfirmTransaction,
 } from "npm:@solana/web3.js@1.99.0";
-import { TOKEN_PROGRAM_ID } from "npm:@solana/spl-token@0.4.9";
+import {
+  getAssociatedTokenAddressSync,
+  TOKEN_PROGRAM_ID,
+} from "npm:@solana/spl-token@0.4.9";
 import {
   buildCreateAtaInstruction,
+  buildExecuteSwapInstruction,
   buildExecuteTransferSolInstruction,
   buildExecuteTransferSplInstruction,
   decodeVaultPolicy,
@@ -16,7 +24,15 @@ import {
   json,
   loadCrank,
   VAULT_PROGRAM_ID,
+  type SwapCpiPayload,
 } from "../_shared/vault.ts";
+import {
+  buildRaydiumSwap,
+  extractRouterCpis,
+  fetchRaydiumQuote,
+  raydiumRouterForCluster,
+  WSOL_MINT,
+} from "../_shared/raydiumRoute.ts";
 import {
   isAssetSupportedOnCluster,
   normalizeVaultAsset,
@@ -55,7 +71,7 @@ Deno.serve(async (req) => {
       {
         error: "Vault execution is disabled",
         code: "VAULT_EXECUTION_DISABLED",
-        note: "Operational kill switch: vault execution is paused on the server.",
+        note: "Kill switch operativo: la ejecución de la bóveda está en pausa en el servidor.",
       },
       503,
     );
@@ -93,7 +109,7 @@ Deno.serve(async (req) => {
       return json(
         {
           error: "unsupported_asset",
-          note: "Supported assets: SOL, USDC, JUP, BONK.",
+          note: "Activos compatibles: SOL, USDC, JUP, BONK.",
         },
         400,
       );
@@ -188,8 +204,423 @@ Deno.serve(async (req) => {
     }
 
     const crankBalance = await connection.getBalance(crank.publicKey);
-    if (crankBalance <= 0) {
-      return json({ error: "Crank has no SOL for fees" }, 503);
+    const MIN_CRANK_LAMPORTS = 10_000_000; // 0.01 SOL: margen para fees de red
+    if (crankBalance < MIN_CRANK_LAMPORTS) {
+      return json(
+        {
+          error: "execution_infrastructure_unavailable",
+          code: "execution_infrastructure_unavailable",
+          note:
+            "El servicio de ejecución automática no está disponible temporalmente. Intenta de nuevo en unos minutos.",
+          balanceLamports: crankBalance,
+          minLamports: MIN_CRANK_LAMPORTS,
+        },
+        503,
+      );
+    }
+
+    const action = String(body.action || "transfer").toLowerCase();
+
+    if (action === "swap") {
+      const targetRaw = String(body.to || body.output_mint || "").trim();
+      if (!targetRaw) {
+        return json(
+          {
+            error: "swap_target_required",
+            code: "swap_target_required",
+            note: "Indica el activo de destino del swap.",
+          },
+          400,
+        );
+      }
+
+      const targetSymbol = normalizeVaultAsset(targetRaw);
+      let outputMint: PublicKey;
+      let outputLabel = targetRaw.toUpperCase();
+      if (targetSymbol) {
+        if (!isAssetSupportedOnCluster(targetSymbol, cluster)) {
+          return json(
+            {
+              error: "target_not_available_on_network",
+              code: "target_not_available_on_network",
+              asset: targetSymbol,
+              cluster,
+              note: `${targetSymbol} no tiene un mint SPL válido en ${cluster}.`,
+            },
+            400,
+          );
+        }
+        outputMint = new PublicKey(VAULT_ASSETS[targetSymbol].mint);
+        outputLabel = targetSymbol;
+      } else {
+        let parsed: PublicKey | null = null;
+        try {
+          parsed = new PublicKey(targetRaw);
+        } catch {
+          parsed = null;
+        }
+        if (!parsed) {
+          return json(
+            {
+              error: "unsupported_target_asset",
+              code: "unsupported_target_asset",
+              note: "Usa SOL, USDC, JUP, BONK o un mint SPL válido.",
+            },
+            400,
+          );
+        }
+        outputMint = parsed;
+      }
+
+      if (outputMint.equals(assetMint)) {
+        return json(
+          {
+            error: "swap_same_asset",
+            code: "swap_same_asset",
+            note: "El activo de origen y el de destino deben ser distintos.",
+          },
+          400,
+        );
+      }
+
+      const inputIsNative = assetMint.equals(PublicKey.default);
+      const outputIsNative = outputMint.equals(PublicKey.default);
+      const inputTradeMint = inputIsNative ? WSOL_MINT : assetMint;
+      const outputTradeMint = outputIsNative ? WSOL_MINT : outputMint;
+
+      if (!outputIsNative) {
+        const outputMintAccount = await connection.getAccountInfo(outputMint);
+        if (
+          !outputMintAccount ||
+          !outputMintAccount.owner.equals(TOKEN_PROGRAM_ID) ||
+          outputMintAccount.data.length !== 82
+        ) {
+          return json(
+            {
+              error: "target_not_available_on_network",
+              code: "target_not_available_on_network",
+              asset: outputLabel,
+              cluster,
+              note: `${outputLabel} no es un mint SPL inicializado en ${cluster}.`,
+            },
+            400,
+          );
+        }
+      }
+
+      const instructions: TransactionInstruction[] = [];
+
+      // The vault must already hold the input. Native SOL is checked against the
+      // vault lamports, SPL against its existing input ATA.
+      let vaultInputAta = addresses.vault;
+      if (!inputIsNative) {
+        const inputAccounts = getVaultTokenAccounts(
+          assetMint,
+          addresses.vault,
+          destination,
+        );
+        vaultInputAta = inputAccounts.vaultAta;
+        const inputAccount = await connection.getAccountInfo(vaultInputAta);
+        if (!inputAccount) {
+          return json(
+            {
+              error: "vault_token_account_missing",
+              code: "vault_token_account_missing",
+              note: "La bóveda no tiene un ATA para el activo de origen. Deposita tokens primero.",
+            },
+            400,
+          );
+        }
+        const inputBalance = await connection.getTokenAccountBalance(
+          vaultInputAta,
+        );
+        if (BigInt(inputBalance.value.amount) < amount) {
+          return json(
+            {
+              error: "insufficient_vault_balance",
+              code: "insufficient_vault_balance",
+              note: "La bóveda no tiene saldo suficiente del activo de origen.",
+            },
+            400,
+          );
+        }
+      } else {
+        const [vaultBalance, rentExemption] = await Promise.all([
+          connection.getBalance(addresses.vault),
+          connection.getMinimumBalanceForRentExemption(0),
+        ]);
+        if (vaultBalance - amountBaseUnits < rentExemption) {
+          return json(
+            { error: "Vault would fall below rent exemption" },
+            400,
+          );
+        }
+      }
+
+      // Las ATAs necesarias deben prepararse por adelantado (pagadas por el
+      // usuario). No las crea el crank: evita subsidiar rent y que el flujo
+      // falle cuando el crank se queda sin SOL.
+      const missingAtas: Array<{ mint: string; owner: string; ata: string; role: string }> = [];
+      const checkedAtas = new Set<string>();
+      const ensureAta = async (
+        mint: PublicKey,
+        ataOwner: PublicKey,
+        role: string,
+      ): Promise<PublicKey> => {
+        const ata = getAssociatedTokenAddressSync(mint, ataOwner, true);
+        const key = ata.toBase58();
+        if (checkedAtas.has(key)) return ata;
+        checkedAtas.add(key);
+        const info = await connection.getAccountInfo(ata);
+        if (!info) {
+          missingAtas.push({
+            mint: mint.toBase58(),
+            owner: ataOwner.toBase58(),
+            ata: key,
+            role,
+          });
+        }
+        return ata;
+      };
+
+      let vaultOutputAta = addresses.vault;
+      let destinationOutputAta = destination;
+      if (!outputIsNative) {
+        vaultOutputAta = await ensureAta(outputMint, addresses.vault, "vault_output");
+        destinationOutputAta = await ensureAta(outputMint, destination, "destination_output");
+      }
+      // Para SOL nativo el router crea y cierra por sí mismo una cuenta WSOL
+      // temporal, pagada con el buffer SOL de la bóveda. No exigimos una ATA
+      // WSOL permanente: el router la cerraría en la primera ejecución y las
+      // ejecuciones siguientes quedarían bloqueadas por "swap_accounts_not_prepared".
+
+      if (missingAtas.length > 0) {
+        return json(
+          {
+            error: "swap_accounts_not_prepared",
+            code: "swap_accounts_not_prepared",
+            missingAtas,
+            note:
+              "Faltan cuentas de token (ATA) necesarias para el swap. Prepáralas una sola vez desde la configuración del vault (el usuario paga el rent).",
+          },
+          400,
+        );
+      }
+
+      const slippageBps = Number(body.slippage_bps ?? 100);
+      const quoteResult = await fetchRaydiumQuote({
+        cluster,
+        inputMint: inputTradeMint.toBase58(),
+        outputMint: outputTradeMint.toBase58(),
+        amountAtomic: amount,
+        slippageBps,
+      });
+      if (!quoteResult.ok) {
+        return json(
+          {
+            error: quoteResult.code,
+            code: quoteResult.code,
+            detail: quoteResult.detail,
+            provider: "raydium",
+            cluster,
+            note:
+              quoteResult.code === "swap_route_not_found"
+                ? "Raydium no encontró una ruta de liquidez para este par en la red actual."
+                : "No se pudo cotizar el swap en Raydium.",
+          },
+          quoteResult.status === 200 ? 502 : quoteResult.status,
+        );
+      }
+
+      const quote = quoteResult.quote;
+      const quoteData = quote.data;
+      if (
+        !quoteData?.outputAmount ||
+        !quoteData?.otherAmountThreshold ||
+        BigInt(quoteData.outputAmount) <= 0n
+      ) {
+        return json(
+          {
+            error: "swap_route_not_found",
+            code: "swap_route_not_found",
+            provider: "raydium",
+            cluster,
+          },
+          400,
+        );
+      }
+
+      // Rechaza rutas con impacto de precio anómalo (típico de pools de devnet
+      // desbalanceados) antes de firmar cualquier transacción.
+      const maxPriceImpactPct = Number(
+        Deno.env.get("MAX_SWAP_PRICE_IMPACT_PCT") ?? 5,
+      );
+      if (Number.isFinite(maxPriceImpactPct) && maxPriceImpactPct > 0) {
+        const priceImpactPct = Number(quoteData.priceImpactPct);
+        if (
+          Number.isFinite(priceImpactPct) &&
+          priceImpactPct > maxPriceImpactPct
+        ) {
+          return json(
+            {
+              error: "swap_price_impact_too_high",
+              code: "swap_price_impact_too_high",
+              priceImpactPct,
+              maxPriceImpactPct,
+              note: `La ruta tiene un impacto de precio de ${priceImpactPct.toFixed(2)}%, por encima del límite de ${maxPriceImpactPct}%. No se ejecutó el swap para proteger tu saldo.`,
+            },
+            400,
+          );
+        }
+      }
+
+      const minAmountOut =
+        body.min_amount_out !== undefined && body.min_amount_out !== null
+          ? BigInt(String(body.min_amount_out))
+          : BigInt(quoteData.otherAmountThreshold);
+
+      const buildResult = await buildRaydiumSwap({
+        cluster,
+        connection,
+        quote,
+        wallet: addresses.vault,
+        inputIsNative,
+        outputIsNative,
+        inputAccount: inputIsNative ? undefined : vaultInputAta,
+        outputAccount: outputIsNative ? undefined : vaultOutputAta,
+      });
+      if (!buildResult.ok) {
+        return json(
+          {
+            error: buildResult.code,
+            code: buildResult.code,
+            detail: buildResult.detail,
+            provider: "raydium",
+            cluster,
+          },
+          buildResult.status === 200 ? 502 : buildResult.status,
+        );
+      }
+
+      const expectedRouter = raydiumRouterForCluster(cluster);
+      const extracted = extractRouterCpis({
+        transaction: buildResult.build.transaction,
+        addressLookupTables: buildResult.build.addressLookupTables,
+        expectedRouter,
+        expectedSigner: addresses.vault,
+      });
+      if (!extracted.ok) {
+        return json(
+          {
+            error: extracted.code,
+            code: extracted.code,
+            detail: extracted.detail,
+            provider: "raydium",
+            cluster,
+          },
+          400,
+        );
+      }
+
+      const remainingAccounts: { pubkey: PublicKey; isWritable: boolean }[] =
+        [];
+      const indexByKey = new Map<string, number>();
+      const cpis: SwapCpiPayload[] = [];
+      for (const cpi of extracted.cpis) {
+        const accountIndexes: number[] = [];
+        for (const account of cpi.accounts) {
+          const key = account.pubkey.toBase58();
+          let index = indexByKey.get(key);
+          if (index === undefined) {
+            index = remainingAccounts.length;
+            indexByKey.set(key, index);
+            remainingAccounts.push({
+              pubkey: account.pubkey,
+              isWritable: account.isWritable,
+            });
+          } else if (account.isWritable) {
+            remainingAccounts[index].isWritable = true;
+          }
+          accountIndexes.push(index);
+        }
+        cpis.push({ accountIndexes, data: cpi.data });
+      }
+
+      instructions.push(
+        await buildExecuteSwapInstruction({
+          policy: addresses.policy,
+          vault: addresses.vault,
+          destination,
+          vaultInputAta,
+          vaultOutputAta,
+          destinationOutputAta,
+          outputMint: outputTradeMint,
+          swapProgram: extracted.program,
+          crank: crank.publicKey,
+          amountIn: amount,
+          minAmountOut,
+          inputIsNative,
+          outputIsNative,
+          cpis,
+          remainingAccounts,
+        }),
+      );
+
+      const { blockhash, lastValidBlockHeight } =
+        await connection.getLatestBlockhash("confirmed");
+      const message = new TransactionMessage({
+        payerKey: crank.publicKey,
+        recentBlockhash: blockhash,
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+          ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100_000 }),
+          ...instructions,
+        ],
+      }).compileToV0Message(buildResult.build.addressLookupTables);
+      const transaction = new VersionedTransaction(message);
+      const serialized = transaction.serialize();
+      if (serialized.length > 1232) {
+        return json(
+          {
+            error: "swap_transaction_too_large",
+            code: "swap_transaction_too_large",
+            size: serialized.length,
+            note: "La ruta necesita demasiadas cuentas para una transacción atómica. Prueba otro par o reduce el slippage.",
+          },
+          400,
+        );
+      }
+      transaction.sign([crank]);
+      const signature = await connection.sendRawTransaction(
+        transaction.serialize(),
+        { skipPreflight: false, maxRetries: 5 },
+      );
+      await connection.confirmTransaction(
+        { signature, blockhash, lastValidBlockHeight },
+        "confirmed",
+      );
+
+      return json({
+        ok: true,
+        action: "swap",
+        provider: "raydium",
+        signature,
+        policy: addresses.policy.toBase58(),
+        vault: addresses.vault.toBase58(),
+        destination: destination.toBase58(),
+        asset: assetSymbol,
+        to: outputLabel,
+        input_mint: inputTradeMint.toBase58(),
+        output_mint: outputTradeMint.toBase58(),
+        amount_in_base_units: amount.toString(),
+        amount_base_units: amount.toString(),
+        expected_amount_out: quoteData.outputAmount,
+        min_amount_out: minAmountOut.toString(),
+        input_is_native: inputIsNative,
+        output_is_native: outputIsNative,
+        price_impact_pct: quoteData.priceImpactPct ?? null,
+        transaction_size: serialized.length,
+      });
     }
 
     const instructions = [];

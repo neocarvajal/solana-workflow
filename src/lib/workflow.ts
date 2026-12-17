@@ -1,5 +1,5 @@
 import {
-  Activity, Bell, Braces, Clock, Globe, LineChart, Send,
+  Activity, Bell, Braces, Clock, Droplets, Gift, Globe, LineChart, Send,
   Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
 } from "lucide-react";
 
@@ -14,10 +14,12 @@ import {
 } from "@/lib/workflowStore";
 import { scheduleToSeconds, type ExecutionMode } from "@/lib/schedule";
 
-export type TriggerType = "price_monitor" | "schedule" | "webhook" | "dexscreener_pair";
+export type TriggerType =
+  | "price_monitor" | "schedule" | "webhook" | "dexscreener_pair" | "raydium_pool";
 export type StepType =
   | "send_transaction" | "send_alert" | "http_request"
-  | "ai_decision" | "dexscreener_lookup" | "swap";
+  | "ai_decision" | "dexscreener_lookup" | "swap"
+  | "raydium_lookup" | "clmm_position" | "harvest_rewards";
 
 export interface Workflow {
   name: string;
@@ -41,55 +43,87 @@ export interface ModuleDef {
 
 export const TRIGGER_MODULES: ModuleDef[] = [
   {
-    type: "price_monitor", kind: "trigger", name: "Price Monitor", description: "Triggers on token price", color: "#14F195", icon: LineChart,
-    defaultParams: { asset: "SOL", condition: "below", value: 80, interval: "1m" }
+    type: "price_monitor", kind: "trigger", name: "Price Monitor", description: "Vigila el precio de un token y dispara el flujo", color: "#14F195", icon: LineChart,
+    defaultParams: { asset: "SOL", condition: "below", value: 80 }
   },
   {
-    type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Watch a pair", color: "#FF6B6B", icon: Activity,
+    type: "dexscreener_pair", kind: "trigger", name: "DexScreener Pair", description: "Vigila un par de DEX en DexScreener", color: "#FF6B6B", icon: Activity,
     defaultParams: { pairAddress: "", metric: "price", condition: "above", value: 0 }
   },
   {
-    type: "schedule", kind: "trigger", name: "Schedule", description: "Run periodically", color: "#FFB020", icon: Clock,
-    defaultParams: { every: "15m" }
+    type: "raydium_pool", kind: "trigger", name: "Raydium Pool", description: "Precio y liquidez de un pool de Raydium", color: "#00C2FF", icon: Droplets,
+    defaultParams: { poolId: "", mintA: "", mintB: "", metric: "price", condition: "below", value: 0 }
   },
   {
-    type: "webhook", kind: "trigger", name: "Webhook In", description: "HTTP entry point", color: "#D85A6A", icon: Webhook,
+    type: "schedule", kind: "trigger", name: "Schedule", description: "Ejecuta el flujo según la frecuencia global", color: "#FFB020", icon: Clock,
+    defaultParams: {}
+  },
+  {
+    type: "webhook", kind: "trigger", name: "Webhook In", description: "Punto de entrada HTTP para eventos externos", color: "#D85A6A", icon: Webhook,
     defaultParams: { path: "/incoming" }
   },
 ];
 
 export const STEP_MODULES: ModuleDef[] = [
   {
-    type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Send SOL / SPL", color: "#9945FF", icon: Send,
-    defaultParams: { to: "", amount: 1, asset: "USDC" }
+    type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Envía SOL o tokens SPL desde la wallet", color: "#9945FF", icon: Send,
+    defaultParams: { to: "", amount: 1, asset: "USDC", vaultNodeKey: "" }
   },
   {
-    type: "send_alert", kind: "step", name: "Alert", description: "Notify user", color: "#F59E0B", icon: Bell,
+    type: "send_alert", kind: "step", name: "Alert", description: "Notifica al usuario por tus canales", color: "#F59E0B", icon: Bell,
     defaultParams: {
       channel: "app",
       title: "Alerta de Solana Workflow",
-      message: "Trigger fired!",
+      message: "¡Disparador activado!",
       email: "",
       chatId: "",
       webhookUrl: "",
       phone: "",
+      provider: "resend",
+      fromEmail: "",
+      // Stable per-node key used to resolve the provider configuration stored
+      // in Vault. It is not a secret and travels with the workflow JSON.
+      nodeKey: "",
     }
   },
   {
-    type: "swap", kind: "step", name: "Jupiter Swap", description: "Token swap", color: "#22D3EE", icon: ArrowLeftRight,
-    defaultParams: { from: "SOL", to: "USDC", amount: 1 }
+    type: "swap", kind: "step", name: "Swap", description: "Intercambio de tokens con proveedor seleccionable", color: "#22D3EE", icon: ArrowLeftRight,
+    defaultParams: {
+      from: "USDC",
+      to: "SOL",
+      amount: 1,
+      slippage: 1,
+      provider: "auto",
+      // Optional extra price gate (normally the Price Monitor trigger handles this).
+      priceAsset: "",
+      priceCondition: "",
+      priceThreshold: "",
+      vaultNodeKey: "",
+    }
   },
   {
-    type: "http_request", kind: "step", name: "HTTP Request", description: "Call an API", color: "#2196F3", icon: Globe,
+    type: "http_request", kind: "step", name: "HTTP Request", description: "Llama a una API externa", color: "#2196F3", icon: Globe,
     defaultParams: { method: "POST", url: "", body: {} }
   },
   {
-    type: "ai_decision", kind: "step", name: "AI Agent", description: "LLM reasoning", color: "#10A37F", icon: Sparkles,
+    type: "ai_decision", kind: "step", name: "AI Agent", description: "Razonamiento del AI Agent con LLM", color: "#10A37F", icon: Sparkles,
     defaultParams: { prompt: "Analyze the data and decide next action." }
   },
   {
-    type: "dexscreener_lookup", kind: "step", name: "DexScreener Lookup", description: "Fetch pair data", color: "#FF6B6B", icon: Braces,
+    type: "dexscreener_lookup", kind: "step", name: "DexScreener Lookup", description: "Consulta datos de un par de DEX", color: "#FF6B6B", icon: Braces,
     defaultParams: { pairAddress: "" }
+  },
+  {
+    type: "raydium_lookup", kind: "step", name: "Raydium Pool Lookup", description: "Consulta precio y liquidez del pool", color: "#00C2FF", icon: Droplets,
+    defaultParams: { poolId: "", mintA: "", mintB: "" }
+  },
+  {
+    type: "clmm_position", kind: "step", name: "CLMM Position", description: "Monitorea una posición CLMM", color: "#8B5CF6", icon: Activity,
+    defaultParams: { positionId: "", metric: "unclaimedUsd", condition: "above", value: 0 }
+  },
+  {
+    type: "harvest_rewards", kind: "step", name: "Harvest Rewards", description: "Cosecha fees y rewards de CLMM", color: "#22C55E", icon: Gift,
+    defaultParams: { positionId: "", action: "collect" }
   },
 ];
 
@@ -126,7 +160,7 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
   const settings = getSettings();
   const globalWallet = settings?.recipientWallet || "";
 
-  const normalize = (module: ModuleDef, params: any) => {
+  const normalize = (module: ModuleDef, params: any, stepIndex = -1) => {
     const defaults = module.defaultParams || {};
     const allowedKeys = Object.keys(defaults);
 
@@ -152,6 +186,18 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
       }
     }
 
+    if (module.type === "send_alert" && stepIndex >= 0) {
+      // Older workflows have no node key. Derive a stable one from the step
+      // position so their config can be migrated without losing the node.
+      const savedKey = typeof cleanParams.nodeKey === "string" ? cleanParams.nodeKey.trim() : "";
+      cleanParams.nodeKey = savedKey || `alert-${stepIndex + 1}`;
+    }
+
+    if ((module.type === "send_transaction" || module.type === "swap") && stepIndex >= 0) {
+      const savedKey = typeof cleanParams.vaultNodeKey === "string" ? cleanParams.vaultNodeKey.trim() : "";
+      cleanParams.vaultNodeKey = savedKey || `${module.type}-${stepIndex + 1}`;
+    }
+
     return cleanParams;
   };
 
@@ -175,7 +221,7 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
       nodes.push({
         id: `n-${Date.now()}-${i}`,
         module: m,
-        params: normalize(m, s.params),
+        params: normalize(m, s.params, i),
         x: pos?.x ?? START_X + idx * NODE_SPACING_X,
         y: pos?.y ?? START_Y,
       });
@@ -183,6 +229,14 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
     }
   });
   return nodes;
+}
+
+/** Cadence is global now; legacy node-level values must not be published. */
+function withoutLegacyCadence(params: Record<string, any>): Record<string, any> {
+  const clean = { ...params };
+  delete clean.interval;
+  delete clean.every;
+  return clean;
 }
 
 export function nodesToWorkflow(name: string, nodes: FlowNode[]): Workflow | null {
@@ -198,11 +252,11 @@ export function nodesToWorkflow(name: string, nodes: FlowNode[]): Workflow | nul
     workflowId: getWorkflowId(),
     trigger: {
       type: first.module.type as TriggerType,
-      params: { ...first.params, _pos: { x: first.x, y: first.y } },
+      params: { ...withoutLegacyCadence(first.params), _pos: { x: first.x, y: first.y } },
     },
     steps: rest.map((n) => ({
       type: n.module.type as StepType,
-      params: { ...n.params, _pos: { x: n.x, y: n.y } },
+      params: { ...withoutLegacyCadence(n.params), _pos: { x: n.x, y: n.y } },
     })),
   };
 }
