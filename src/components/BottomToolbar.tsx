@@ -477,15 +477,26 @@ const BottomToolbar: React.FC = () => {
                 throw new Error("Falta la URL del HTTP Request");
               }
 
-              const hasBody = node.params.body && Object.keys(node.params.body).length > 0;
-              const response = await fetch(url, {
-                method,
-                headers: hasBody ? { "Content-Type": "application/json" } : undefined,
-                body: hasBody ? JSON.stringify(node.params.body) : undefined,
+              // The browser cannot always call arbitrary third-party URLs
+              // directly (CORS/mixed content). Proxy through our own API so the
+              // HTTP Request node behaves the same as the server-side cron.
+              const response = await fetch("/api/http-request", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  method,
+                  url,
+                  body: node.params.body,
+                }),
               });
 
               if (!response.ok) {
-                throw new Error(`HTTP ${response.status} al llamar ${url}`);
+                const errorBody = await response.json().catch(() => ({}));
+                throw new Error(
+                  errorBody.detail
+                    ? `HTTP ${response.status}: ${errorBody.detail}`
+                    : `HTTP ${response.status} al llamar ${url}`,
+                );
               }
 
               desc = `${method} ${url} respondió ${response.status}`;
