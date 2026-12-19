@@ -24,7 +24,7 @@ import {
   setAutomationActive,
   type WorkflowAutomationRow,
 } from '@/lib/automation';
-import { workflowToGraph, nodesToWorkflow } from "@/lib/workflow";
+import { workflowToGraph, nodesToWorkflow, type WorkflowEdge } from "@/lib/workflow";
 import {
   getWorkflow, getOnchainMeta, setOnchainMeta, setScenarioName, setFlowNodes, setFlowGraph, updateWorkflow,
   getFlowNodes, getFlowEdges, getCanvasScale, setCanvasScale, subscribeScale, getScenarioName,
@@ -50,7 +50,7 @@ import TransactionSuccessModal from './TransactionSuccessModal';
 import { TriggerEngine } from "@/lib/triggerEngine";
 import { sendAlert } from "@/lib/alerts";
 import { useRouter } from 'next/router';
-import { resolveHttpParams, summarizeHttpOutputForLog, type HttpStepOutput } from "@/lib/httpStep";
+import { buildHttpErrorMessage, resolveHttpParams, summarizeHttpOutputForLog, type HttpStepOutput } from "@/lib/httpStep";
 import { resolveTemplates, type TemplateContext } from "@/lib/template";
 import {
   evaluateCondition,
@@ -755,7 +755,9 @@ const BottomToolbar: React.FC = () => {
               execCtx.last = execCtx.steps[i];
 
               if (!httpOutput.ok) {
-                throw new Error(httpOutput.error || `HTTP ${httpOutput.status} al llamar ${httpOutput.url}`);
+                throw new Error(
+                  buildHttpErrorMessage(httpOutput),
+                );
               }
 
               desc = summarizeHttpOutputForLog(httpOutput);
@@ -991,6 +993,7 @@ const BottomToolbar: React.FC = () => {
       linearNodes: FlowNode[],
       execCtx: typeof executionContext,
       indexLookup?: Map<string, number>,
+      flowEdges: WorkflowEdge[] = [],
     ) => {
       const descriptors = linearNodes.map((n) => ({ type: n.module.type, params: n.params }));
       const cursor = new FlowCursor(linearNodes.length);
@@ -1006,10 +1009,22 @@ const BottomToolbar: React.FC = () => {
         const globalIdx = indexLookup?.get(node.id) ?? localIdx;
         await executeStepOnContext(node, globalIdx, execCtx, descriptors, cursor);
         cursor.advance();
-        if (!cursor.done && !indexLookup) {
+        if (!cursor.done) {
           setRunningNodeId(null);
-          setAnimatingLineIndex(localIdx);
-          await new Promise((r) => setTimeout(r, 1200));
+          if (indexLookup) {
+            const nextNode = linearNodes[cursor.index];
+            const edge = flowEdges.find((e) => e.source === node.id && e.target === nextNode?.id);
+            if (edge) {
+              setAnimatingEdgeId(edge.id);
+              await new Promise((r) => setTimeout(r, 900));
+              setAnimatingEdgeId(null);
+            } else {
+              await new Promise((r) => setTimeout(r, 350));
+            }
+          } else {
+            setAnimatingLineIndex(localIdx);
+            await new Promise((r) => setTimeout(r, 1200));
+          }
         }
       }
     };
@@ -1054,7 +1069,7 @@ const BottomToolbar: React.FC = () => {
               .map((sn) => nodeById.get(sn.id))
               .filter((n): n is FlowNode => Boolean(n));
             const ctx = context as typeof executionContext;
-            await runLinearFlow(flowSegment, ctx, nodeIndices);
+            await runLinearFlow(flowSegment, ctx, nodeIndices, edges);
             return { context: ctx };
           },
           onBeforeEdge: async (edge) => {
