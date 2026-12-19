@@ -236,7 +236,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
       placeholder: "Alerta de precio",
       description: "Asunto del email o título de la notificación (opcional)",
     },
-    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Precio actual de {{asset}}: {{price}}", description: "Inserta variables compatibles con los nodos anteriores. Las variables no disponibles se limpian automáticamente al enviar." },
+    { key: "message", label: "Mensaje", type: "textarea", placeholder: "Precio: {{price}} | status={{http.status}} | item={{item.id}} | total={{aggregated.length}}", description: "Usa variables del trigger y del contexto: {{http.json...}}, {{steps.n...}}, {{item...}}, {{loop.index}}, {{aggregated}}. Las no disponibles se limpian al enviar." },
     {
       key: "email", label: "Email destinatario", type: "email",
       showWhen: { key: "channel", equals: "email" },
@@ -290,8 +290,8 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
         { value: "DELETE", label: "DELETE" },
       ]
     },
-    { key: "url", label: "URL", type: "text", placeholder: "https://api.example.com/data" },
-    { key: "body", label: "Body (JSON)", type: "textarea", placeholder: '{ "key": "value" }', description: "Request body for POST/PUT", json: true },
+    { key: "url", label: "URL", type: "text", placeholder: "https://api.example.com/data?id={{http.json.id}}", description: "Puedes usar plantillas {{...}} con datos del trigger o pasos previos." },
+    { key: "body", label: "Body (JSON)", type: "textarea", placeholder: '{ "asset": "{{asset}}", "price": "{{price}}" }', description: "Request body para POST/PUT. Soporta plantillas {{...}} (trigger, http, steps, item, loop).", json: true },
   ],
 
   condition: [
@@ -343,7 +343,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     {
       key: "source", label: "Array de entrada", type: "text",
       placeholder: "{{http.json.items}}",
-      description: "Usa {{...}} para leer una lista del contexto (ej. {{http.json.items}} o {{steps.1.json.data}}).",
+      description: "Usa {{...}} para leer una lista del contexto (ej. {{http.json.items}}, {{steps.1.json.data}} o {{aggregated}}).",
     },
     {
       key: "blockSteps", label: "Pasos en el bloque (0 = automático)", type: "number", placeholder: "0",
@@ -442,7 +442,7 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
   ],
 
   ai_decision: [
-    { key: "prompt", label: "AI Prompt", type: "textarea", placeholder: "Analyze the data and decide next action.", description: "Instruction for the AI agent" },
+    { key: "prompt", label: "AI Prompt", type: "textarea", placeholder: "Analiza {{http.json}} y decide la acción para {{asset}} (iteración {{loop.index}}).", description: "Instrucción para el agente. Soporta {{...}} (trigger, http, steps, item, loop, aggregated)." },
   ],
 
   dexscreener_lookup: [

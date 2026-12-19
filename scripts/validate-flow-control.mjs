@@ -29,6 +29,7 @@ import {
 for (const [a, b] of [
   ["src/lib/flowControl.ts", "supabase/functions/_shared/flowControl.ts"],
   ["src/lib/template.ts", "supabase/functions/_shared/template.ts"],
+  ["src/lib/graphFlow.ts", "supabase/functions/_shared/graphFlow.ts"],
 ]) {
   assert.equal(
     fs.readFileSync(path.resolve(a), "utf8"),
@@ -402,5 +403,105 @@ const r2 = await executeWorkflowGraph(g2.nodes, g2.edges, { trigger:{x:"2"}, ste
   },
 });
 assert.deepEqual(r2.executedNodeIds, ["t","if1","b"]);
+
+// Router default path when no rule matches
+const routerDefault = {
+  trigger: { type: "manual", params: {} },
+  nodes: [
+    { id:"t", kind:"trigger", type:"manual", params:{} },
+    { id:"r", kind:"step", type:"router", params:{ mode:"first_match", routes:[{id:"r1",label:"R1",left:"{{trigger.x}}",operator:"==",right:"1"}], defaultLabel:"Default" } },
+    { id:"a", kind:"step", type:"send_alert", params:{} },
+    { id:"d", kind:"step", type:"send_alert", params:{} },
+  ],
+  edges: [
+    { id:"e1", source:"t", target:"r", order:0 },
+    { id:"e2", source:"r", target:"a", routeId:"r1", label:"R1", order:1 },
+    { id:"e3", source:"r", target:"d", routeId:"default", label:"Default", isDefault:true, order:2 },
+  ],
+};
+const g3 = normalizeWorkflowGraph(routerDefault);
+const r3 = await executeWorkflowGraph(g3.nodes, g3.edges, { trigger:{x:"2"}, steps:[], last:null }, {
+  resolveTemplates, evaluateCondition,
+  runNode: async ({ node, nodeIndex, context }) => {
+    if (node.kind === "trigger") return {};
+    const out = { type: node.type, ok:true, nodeId: node.id };
+    context.steps[nodeIndex] = out; context.last = out; return { output: out };
+  },
+});
+assert.deepEqual(r3.executedNodeIds, ["t","r","d"]);
+
+// No matching route and no default: branch dead-ends safely (no downstream execution)
+const noRoute = {
+  trigger: { type: "manual", params: {} },
+  nodes: [
+    { id:"t", kind:"trigger", type:"manual", params:{} },
+    { id:"r", kind:"step", type:"router", params:{ mode:"first_match", routes:[{id:"r1",label:"R1",left:"{{trigger.x}}",operator:"==",right:"1"}], defaultLabel:"Default" } },
+    { id:"a", kind:"step", type:"send_alert", params:{} },
+  ],
+  edges: [
+    { id:"e1", source:"t", target:"r", order:0 },
+    { id:"e2", source:"r", target:"a", routeId:"r1", label:"R1", order:1 },
+  ],
+};
+const g4 = normalizeWorkflowGraph(noRoute);
+const r4 = await executeWorkflowGraph(g4.nodes, g4.edges, { trigger:{x:"2"}, steps:[], last:null }, {
+  resolveTemplates, evaluateCondition,
+  runNode: async ({ node, nodeIndex, context }) => {
+    if (node.kind === "trigger") return {};
+    const out = { type: node.type, ok:true, nodeId: node.id };
+    context.steps[nodeIndex] = out; context.last = out; return { output: out };
+  },
+});
+assert.deepEqual(r4.executedNodeIds, ["t","r"]);
+
+// Graph safety limit
+const g5 = normalizeWorkflowGraph({ trigger:{type:"manual",params:{}}, steps:[{type:"send_alert",params:{}},{type:"send_alert",params:{}}] });
+const r5 = await executeWorkflowGraph(g5.nodes, g5.edges, { trigger:{}, steps:[], last:null }, {
+  resolveTemplates, evaluateCondition, maxSteps: 2,
+  runNode: async ({ node, nodeIndex, context }) => {
+    const out = { type: node.type, ok:true, nodeId: node.id };
+    context.steps[nodeIndex] = out; context.last = out; return { output: out };
+  },
+});
+assert.equal(r5.ok, false);
+assert.match(String(r5.error), /límite máximo/);
+
+// Composed E2E-style case: HTTP response context -> Router/Merge -> Alert template
+const composed = {
+  trigger: { type: "manual", params: {} },
+  nodes: [
+    { id:"t", kind:"trigger", type:"manual", params:{} },
+    { id:"r", kind:"step", type:"router", params:{ mode:"all_matching", routes:[
+      {id:"ok",label:"OK",left:"{{http.status}}",operator:"==",right:"200"},
+      {id:"has",label:"HAS",left:"{{http.json.items}}",operator:"exists",right:""},
+    ], defaultLabel:"Default" } },
+    { id:"a", kind:"step", type:"send_alert", params:{ message:"status {{http.status}}" } },
+    { id:"b", kind:"step", type:"send_alert", params:{ message:"count {{http.json.items.length}}" } },
+    { id:"m", kind:"step", type:"merge", params:{ strategy:"combine" } },
+  ],
+  edges: [
+    { id:"e1", source:"t", target:"r", order:0 },
+    { id:"e2", source:"r", target:"a", routeId:"ok", label:"OK", order:1 },
+    { id:"e3", source:"r", target:"b", routeId:"has", label:"HAS", order:2 },
+    { id:"e4", source:"a", target:"m", order:3 },
+    { id:"e5", source:"b", target:"m", order:4 },
+  ],
+};
+const gc = normalizeWorkflowGraph(composed);
+const ctxC = { trigger:{}, steps:[], last:null, http:{ ok:true, status:200, json:{ items:[{name:"SOL"},{name:"JUP"}] } } };
+const rc = await executeWorkflowGraph(gc.nodes, gc.edges, ctxC, {
+  resolveTemplates, evaluateCondition,
+  runNode: async ({ node, nodeIndex, context }) => {
+    if (node.kind === "trigger") return {};
+    if (node.type === "send_alert") {
+      const out = { type:"send_alert", ok:true, nodeId: node.id, message: resolveTemplates(node.params.message || "", context) };
+      context.steps[nodeIndex] = out; context.last = out; return { output: out };
+    }
+    if (node.type === "merge") return { output: context.steps[nodeIndex] || context.last || null };
+    return {};
+  },
+});
+assert.equal(rc.ok, true);
+assert.deepEqual(rc.finalContext.last.items.map((x)=>x.message), ["status 200","count 2"]);
 
 console.log("Fase 1 + Fase 2 + Fase 3 OK: condiciones, loops, iterator, aggregator, router/if_else/merge y paridad");

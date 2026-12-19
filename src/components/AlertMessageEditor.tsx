@@ -21,6 +21,11 @@ export const ALERT_MESSAGE_VARIABLES: AlertVariable[] = [
   { token: "explorerUrl", label: "Alias de txUrl", group: "tx" },
   { token: "workflow", label: "Nombre del workflow", group: "general" },
   { token: "timestamp", label: "Fecha y hora", group: "general" },
+  { token: "http.status", label: "HTTP status", group: "general" },
+  { token: "http.json", label: "HTTP JSON (body)", group: "general" },
+  { token: "item", label: "Item actual (iterator)", group: "general" },
+  { token: "loop.index", label: "Índice de iteración", group: "general" },
+  { token: "aggregated", label: "Resultado agregado", group: "general" },
 ];
 
 const TOKEN_SPLIT = /(\{\{\s*[\w.]+\s*\}\})/g;
