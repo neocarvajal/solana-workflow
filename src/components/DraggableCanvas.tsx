@@ -52,7 +52,7 @@ const DraggableCanvas: React.FC = () => {
     isDefault?: boolean;
   } | null>(null);
   const [search, setSearch] = useState("");
-  const [pickerCategory, setPickerCategory] = useState<"all" | "ai" | "triggers" | "actions">("all");
+  const [pickerCategory, setPickerCategory] = useState<"all" | "ai" | "triggers" | "actions" | "flow">("all");
   const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
   const [errorNodeId, setErrorNodeIdState] = useState<string | null>(getErrorNodeId());
   const [savedNodeId, setSavedNodeIdState] = useState<string | null>(getSavedNodeId());
@@ -541,6 +541,7 @@ const DraggableCanvas: React.FC = () => {
   };
 
   const baseModules = nodes.length === 0 ? ALL_MODULES : STEP_MODULES;
+  const FLOW_TYPES = new Set(["condition", "repeater", "iterator", "array_aggregator", "router", "if_else", "merge"]);
   const filtered = baseModules.filter((m) => {
     const q = search.trim().toLowerCase();
     const matchesSearch =
@@ -551,6 +552,7 @@ const DraggableCanvas: React.FC = () => {
     if (!matchesSearch) return false;
     if (pickerCategory === "all") return true;
     if (pickerCategory === "triggers") return m.kind === "trigger";
+    if (pickerCategory === "flow") return FLOW_TYPES.has(m.type);
     if (pickerCategory === "actions") return m.kind === "step" && m.type !== "ai_decision";
     if (pickerCategory === "ai") return m.type === "ai_decision";
     return true;
@@ -981,6 +983,13 @@ const DraggableCanvas: React.FC = () => {
               >
                 <Wrench className="h-4 w-4" /> Actions
               </button>
+              <button
+                type="button"
+                onClick={() => setPickerCategory("flow")}
+                className={`flex min-h-10 items-center gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${pickerCategory === "flow" ? "bg-primary/10 font-medium text-primary" : "hover:bg-muted"}`}
+              >
+                <span className="grid h-4 w-4 place-items-center text-[13px]">⑂</span> Flow control
+              </button>
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col">
@@ -1005,9 +1014,37 @@ const DraggableCanvas: React.FC = () => {
                 </button>
               </div>
 
+              <div className="flex gap-1 overflow-x-auto border-b border-border/40 p-2 sm:hidden">
+                {([
+                  { key: "all", label: "All" },
+                  { key: "ai", label: "AI" },
+                  { key: "triggers", label: "Triggers", disabled: nodes.length > 0 },
+                  { key: "actions", label: "Actions" },
+                  { key: "flow", label: "Flow" },
+                ] as const).map((cat) => (
+                  <button
+                    key={cat.key}
+                    type="button"
+                    disabled={"disabled" in cat && cat.disabled}
+                    onClick={() => setPickerCategory(cat.key)}
+                    className={`shrink-0 rounded-full px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
+                      pickerCategory === cat.key ? "bg-primary/15 text-primary" : "bg-muted/60 text-muted-foreground hover:bg-muted"
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ))}
+              </div>
+
               <div className="min-h-0 flex-1 overflow-y-auto p-2">
                 <div className="px-2 py-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                  {nodes.length === 0 ? "All modules" : "Action modules"}
+                  {pickerCategory === "flow"
+                    ? "Flow control"
+                    : pickerCategory === "triggers"
+                      ? "Triggers"
+                      : pickerCategory === "ai"
+                        ? "AI modules"
+                        : nodes.length === 0 ? "All modules" : "Action modules"}
                 </div>
                 {filtered.map((mod) => {
                   const Icon = mod.icon;
