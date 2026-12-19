@@ -1,14 +1,17 @@
 import React, { useState, useRef, useCallback, useEffect } from "react";
 import { useWallet } from "@solana/wallet-adapter-react";
 import NodeSettingsModal from "./NodeSettingsModal";
-import { Plus, Sparkles, Search, Zap, Wrench, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Plus, Sparkles, Search, Zap, Wrench, X, ZoomIn, ZoomOut, Link2 } from "lucide-react";
+import { toast } from "sonner";
 import DraggableNode from "./DraggableNode";
-import type { FlowNode, ModuleDef } from "@/lib/workflow";
+import type { FlowNode, ModuleDef, WorkflowEdge } from "@/lib/workflow";
 import { STEP_MODULES, ALL_MODULES } from "@/lib/workflow";
+import { isBranchedGraph, wouldCreateCycle } from "@/lib/graphFlow";
 import {
   getFlowNodes, setFlowNodes, subscribeNodes,
+  getFlowEdges, setFlowEdges, setFlowGraph, subscribeEdges,
   getCanvasScale, setCanvasScale, subscribeScale,
-  subscribeRunningNode, subscribeAnimatingLine,
+  subscribeRunningNode, subscribeAnimatingLine, subscribeAnimatingEdge,
   subscribeErrorNode, getErrorNodeId, setErrorNodeId,
   subscribeSavedNode, getSavedNodeId, flashSavedNode,
   getExecutionMode, subscribeExecutionMode,
@@ -22,6 +25,7 @@ const NODE_RADIUS = 48;
 const DraggableCanvas: React.FC = () => {
   const { publicKey } = useWallet();
   const [nodes, setNodes] = useState<FlowNode[]>(getFlowNodes());
+  const [edges, setEdges] = useState<WorkflowEdge[]>(getFlowEdges());
   const [settingsNode, setSettingsNode] = useState<FlowNode | null>(null);
 
   const openSettings = (node: FlowNode) => {
@@ -32,13 +36,28 @@ const DraggableCanvas: React.FC = () => {
     setSettingsNode(null);
   };
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [insertIndex, setInsertIndex] = useState<number>(0);
+  const [insertContext, setInsertContext] = useState<{
+    kind: "root" | "append" | "edge";
+    sourceId?: string;
+    edgeId?: string;
+    routeId?: string;
+    label?: string;
+    isDefault?: boolean;
+    yOffset?: number;
+  }>({ kind: "root" });
+  const [connectingFrom, setConnectingFrom] = useState<{
+    sourceId: string;
+    routeId?: string;
+    label?: string;
+    isDefault?: boolean;
+  } | null>(null);
   const [search, setSearch] = useState("");
   const [pickerCategory, setPickerCategory] = useState<"all" | "ai" | "triggers" | "actions">("all");
   const [runningNodeId, setRunningNodeId] = useState<string | null>(null);
   const [errorNodeId, setErrorNodeIdState] = useState<string | null>(getErrorNodeId());
   const [savedNodeId, setSavedNodeIdState] = useState<string | null>(getSavedNodeId());
   const [animatingLineIndex, setAnimatingLineIndex] = useState<number>(-1);
+  const [animatingEdgeId, setAnimatingEdgeId] = useState<string | null>(null);
   const [executionMode, setExecutionMode] = useState(getExecutionMode);
   const [vaultConfigured, setVaultConfigured] = useState<boolean | null>(null);
 
@@ -60,22 +79,35 @@ const DraggableCanvas: React.FC = () => {
   /* Sync with store */
   useEffect(() => {
     const unsubNodes = subscribeNodes((n) => setNodes([...n]));
+    const unsubEdges = subscribeEdges((e) => setEdges([...e]));
     const unsubScale = subscribeScale((s) => setScale(s));
     const unsubRunning = subscribeRunningNode((id) => setRunningNodeId(id));
     const unsubError = subscribeErrorNode((id) => setErrorNodeIdState(id));
     const unsubSaved = subscribeSavedNode((id) => setSavedNodeIdState(id));
     const unsubAnimating = subscribeAnimatingLine((idx) => setAnimatingLineIndex(idx));
+    const unsubAnimatingEdge = subscribeAnimatingEdge((id) => setAnimatingEdgeId(id));
     const unsubExecutionMode = subscribeExecutionMode(setExecutionMode);
     return () => {
       unsubNodes();
+      unsubEdges();
       unsubScale();
       unsubRunning();
       unsubError();
       unsubSaved();
       unsubAnimating();
+      unsubAnimatingEdge();
       unsubExecutionMode();
     };
   }, []);
+
+  useEffect(() => {
+    if (!connectingFrom) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setConnectingFrom(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [connectingFrom]);
 
   useEffect(() => {
     let cancelled = false;
@@ -254,39 +286,146 @@ const DraggableCanvas: React.FC = () => {
     []
   );
 
-  /* ── Node double-click → settings ────────────── */
+  /* ── Next available branch metadata for Router / If-Else ── */
+  const nextRouteMetaForNode = (sourceNode: FlowNode, currentEdges: WorkflowEdge[]) => {
+    const out = currentEdges.filter((e) => e.source === sourceNode.id);
+    if (sourceNode.module.type === "if_else") {
+      const hasTrue = out.some((e) => e.routeId === "true" || !e.routeId);
+      if (!hasTrue) {
+        return { routeId: "true", label: String(sourceNode.params.trueLabel || "True"), isDefault: false, yOffset: -115 };
+      }
+      return { routeId: "false", label: String(sourceNode.params.falseLabel || "False"), isDefault: false, yOffset: 115 };
+    }
+    if (sourceNode.module.type === "router") {
+      const rules = Array.isArray(sourceNode.params.routes) ? sourceNode.params.routes : [];
+      const usedRouteIds = new Set(out.map((e) => e.routeId).filter(Boolean));
+      const freeRule = rules.find((r: any) => r?.id && !usedRouteIds.has(r.id));
+      const offsetSteps = [0, -120, 120, -230, 230];
+      const yOffset = offsetSteps[out.length % offsetSteps.length] ?? out.length * 110;
+      if (freeRule) {
+        return { routeId: String(freeRule.id), label: String(freeRule.label || freeRule.id), isDefault: false, yOffset };
+      }
+      const hasDefault = out.some((e) => e.isDefault || e.routeId === "default");
+      if (!hasDefault) {
+        return { routeId: "default", label: String(sourceNode.params.defaultLabel || "Default"), isDefault: true, yOffset };
+      }
+      const firstRule = rules[0];
+      return {
+        routeId: firstRule ? String(firstRule.id) : "default",
+        label: firstRule ? String(firstRule.label || firstRule.id) : String(sourceNode.params.defaultLabel || "Default"),
+        isDefault: !firstRule,
+        yOffset,
+      };
+    }
+    return { routeId: undefined, label: undefined, isDefault: false, yOffset: 0 };
+  };
+
+  /* ── Node click / double-click → connect or settings ── */
   const onNodeDoubleClick = useCallback((node: FlowNode) => {
+    if (connectingFrom) {
+      if (connectingFrom.sourceId === node.id) {
+        setConnectingFrom(null);
+        return;
+      }
+      if (node.module.kind === "trigger") {
+        toast.error("No puedes conectar una salida hacia el trigger inicial.");
+        return;
+      }
+      const currentEdges = getFlowEdges();
+      if (wouldCreateCycle(currentEdges, connectingFrom.sourceId, node.id)) {
+        toast.error("Esa conexión crearía un ciclo en el flujo.");
+        return;
+      }
+      if (currentEdges.some((e) => e.source === connectingFrom.sourceId && e.target === node.id)) {
+        toast.error("Ya existe una conexión entre esos nodos.");
+        setConnectingFrom(null);
+        return;
+      }
+      const newEdge: WorkflowEdge = {
+        id: `e-${connectingFrom.sourceId}-${node.id}-${Date.now().toString(36)}`,
+        source: connectingFrom.sourceId,
+        target: node.id,
+        routeId: connectingFrom.routeId,
+        label: connectingFrom.label,
+        isDefault: connectingFrom.isDefault,
+        order: currentEdges.length,
+      };
+      setFlowEdges([...currentEdges, newEdge]);
+      setConnectingFrom(null);
+      toast.success("Nodos conectados");
+      return;
+    }
     openSettings(node);
-  }, []);
+  }, [connectingFrom]);
 
   /* ── Delete node ───────────────────────────── */
   const onDeleteNode = useCallback((id: string) => {
-    setFlowNodes(getFlowNodes().filter((n) => n.id !== id));
+    const currentNodes = getFlowNodes();
+    const currentEdges = getFlowEdges();
+    const inEdges = currentEdges.filter((e) => e.target === id);
+    const outEdges = currentEdges.filter((e) => e.source === id);
+    let nextEdges = currentEdges.filter((e) => e.source !== id && e.target !== id);
+
+    // Si era un nodo de paso 1-a-1, reconecta entrada con salida preservando ruta.
+    if (inEdges.length === 1 && outEdges.length === 1) {
+      const eIn = inEdges[0];
+      const eOut = outEdges[0];
+      if (eIn.source !== eOut.target && !wouldCreateCycle(nextEdges, eIn.source, eOut.target)) {
+        nextEdges = [
+          ...nextEdges,
+          {
+            id: `e-${eIn.source}-${eOut.target}-${Date.now().toString(36)}`,
+            source: eIn.source,
+            target: eOut.target,
+            routeId: eIn.routeId,
+            label: eIn.label,
+            isDefault: eIn.isDefault,
+            order: eIn.order ?? nextEdges.length,
+          },
+        ];
+      }
+    }
+
+    setFlowGraph(currentNodes.filter((n) => n.id !== id), nextEdges);
   }, []);
 
   /* ── Add node (from picker) ────────────────── */
-  const openPicker = (index: number) => {
-    setInsertIndex(index);
+  const openRootPicker = () => {
+    setInsertContext({ kind: "root" });
     setSearch("");
-    setPickerCategory(nodes.length === 0 ? "all" : "actions");
+    setPickerCategory("all");
+    setPickerOpen(true);
+  };
+
+  const openPickerForEdge = (edge: WorkflowEdge) => {
+    setInsertContext({ kind: "edge", edgeId: edge.id });
+    setSearch("");
+    setPickerCategory("actions");
+    setPickerOpen(true);
+  };
+
+  const openPickerFromNode = (
+    sourceId: string,
+    branch?: { routeId?: string; label?: string; isDefault?: boolean; yOffset?: number },
+  ) => {
+    setInsertContext({
+      kind: "append",
+      sourceId,
+      routeId: branch?.routeId,
+      label: branch?.label,
+      isDefault: branch?.isDefault,
+      yOffset: branch?.yOffset ?? 0,
+    });
+    setSearch("");
+    setPickerCategory("actions");
     setPickerOpen(true);
   };
 
   const addModule = (mod: ModuleDef) => {
     const current = getFlowNodes();
+    const currentEdges = getFlowEdges();
     let x = 200;
     let y = 300;
-    if (current.length > 0) {
-      if (insertIndex > 0 && insertIndex <= current.length) {
-        const prev = current[insertIndex - 1];
-        x = prev.x + 220;
-        y = prev.y;
-      } else if (current.length > 0) {
-        const last = current[current.length - 1];
-        x = last.x + 220;
-        y = last.y;
-      }
-    }
 
     const newNodeParams = { ...mod.defaultParams };
     if (mod.type === "send_alert") {
@@ -303,24 +442,101 @@ const DraggableCanvas: React.FC = () => {
       }
     }
 
-    const newNode: FlowNode = {
-      id: `n-${Date.now()}`,
-      module: mod,
-      params: newNodeParams,
-      x,
-      y,
-    };
+    const newNodeId = `n-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const next = [...current];
-    next.splice(insertIndex, 0, newNode);
+    if (insertContext.kind === "edge" && insertContext.edgeId) {
+      const targetEdge = currentEdges.find((e) => e.id === insertContext.edgeId);
+      if (targetEdge) {
+        const src = current.find((n) => n.id === targetEdge.source);
+        const dst = current.find((n) => n.id === targetEdge.target);
+        if (src && dst) {
+          x = (src.x + dst.x) / 2;
+          y = (src.y + dst.y) / 2;
+        }
+        const newNode: FlowNode = { id: newNodeId, module: mod, params: newNodeParams, x, y };
+        const edgeIdx = currentEdges.findIndex((e) => e.id === targetEdge.id);
+        const nextNodes = [...current];
+        const dstIdx = nextNodes.findIndex((n) => n.id === targetEdge.target);
+        if (dstIdx >= 0) nextNodes.splice(dstIdx, 0, newNode);
+        else nextNodes.push(newNode);
 
-    for (let i = insertIndex + 1; i < next.length; i++) {
-      if (next[i].x <= next[i - 1].x + 100) {
-        next[i] = { ...next[i], x: next[i - 1].x + 220 };
+        // Nudge target node right if too close on same horizontal line
+        if (dst && Math.abs(dst.y - y) < 40 && dst.x - x < 160) {
+          const shift = 220;
+          for (let k = 0; k < nextNodes.length; k++) {
+            if (nextNodes[k].id !== newNodeId && nextNodes[k].x >= dst.x) {
+              nextNodes[k] = { ...nextNodes[k], x: nextNodes[k].x + shift };
+            }
+          }
+          if (src) newNode.x = src.x + 220;
+        }
+
+        const firstHalf: WorkflowEdge = {
+          id: `e-${targetEdge.source}-${newNodeId}-${Date.now().toString(36)}`,
+          source: targetEdge.source,
+          target: newNodeId,
+          routeId: targetEdge.routeId,
+          label: targetEdge.label,
+          isDefault: targetEdge.isDefault,
+          order: targetEdge.order,
+        };
+        const secondHalf: WorkflowEdge = {
+          id: `e-${newNodeId}-${targetEdge.target}-${Date.now().toString(36)}`,
+          source: newNodeId,
+          target: targetEdge.target,
+          order: edgeIdx + 1,
+        };
+        const nextEdges = [...currentEdges];
+        nextEdges.splice(edgeIdx, 1, firstHalf, secondHalf);
+        setFlowGraph(nextNodes, nextEdges);
+        setPickerOpen(false);
+        return;
       }
     }
 
-    setFlowNodes(next);
+    if (insertContext.kind === "append" && insertContext.sourceId) {
+      const sourceNode = current.find((n) => n.id === insertContext.sourceId);
+      if (sourceNode) {
+        x = sourceNode.x + 220;
+        y = sourceNode.y + (insertContext.yOffset ?? 0);
+        const newNode: FlowNode = { id: newNodeId, module: mod, params: newNodeParams, x, y };
+        const nextNodes = [...current, newNode];
+        const newEdge: WorkflowEdge = {
+          id: `e-${sourceNode.id}-${newNodeId}-${Date.now().toString(36)}`,
+          source: sourceNode.id,
+          target: newNodeId,
+          routeId: insertContext.routeId,
+          label: insertContext.label,
+          isDefault: insertContext.isDefault,
+          order: currentEdges.length,
+        };
+        setFlowGraph(nextNodes, [...currentEdges, newEdge]);
+        setPickerOpen(false);
+        return;
+      }
+    }
+
+    // Root or fallback append
+    if (current.length > 0) {
+      const last = current[current.length - 1];
+      x = last.x + 220;
+      y = last.y;
+    }
+    const newNode: FlowNode = { id: newNodeId, module: mod, params: newNodeParams, x, y };
+    const nextNodes = [...current, newNode];
+    const nextEdges =
+      current.length > 0
+        ? [
+          ...currentEdges,
+          {
+            id: `e-${current[current.length - 1].id}-${newNodeId}-${Date.now().toString(36)}`,
+            source: current[current.length - 1].id,
+            target: newNodeId,
+            order: currentEdges.length,
+          },
+        ]
+        : currentEdges;
+    setFlowGraph(nextNodes, nextEdges);
     setPickerOpen(false);
   };
 
@@ -340,34 +556,83 @@ const DraggableCanvas: React.FC = () => {
     return true;
   });
 
+  const nodeMap = React.useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const branched = React.useMemo(
+    () =>
+      isBranchedGraph(
+        nodes.map((n) => ({ id: n.id, kind: n.module.kind, type: n.module.type, params: n.params })),
+        edges,
+      ),
+    [nodes, edges],
+  );
+
+  const edgeGeometry = (edge: WorkflowEdge) => {
+    const src = nodeMap.get(edge.source);
+    const dst = nodeMap.get(edge.target);
+    if (!src || !dst) return null;
+    const x1 = src.x + NODE_RADIUS;
+    const y1 = src.y;
+    const x2 = dst.x - NODE_RADIUS;
+    const y2 = dst.y;
+    let c1x: number;
+    let c1y: number;
+    let c2x: number;
+    let c2y: number;
+    if (x2 >= x1) {
+      const dx = Math.max(48, (x2 - x1) * 0.5);
+      c1x = x1 + dx;
+      c1y = y1;
+      c2x = x2 - dx;
+      c2y = y2;
+    } else {
+      const lift = y1 <= y2 ? -80 : 80;
+      c1x = x1 + 80;
+      c1y = y1 + lift;
+      c2x = x2 - 80;
+      c2y = y2 + lift;
+    }
+    const d = `M ${x1} ${y1} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${x2} ${y2}`;
+    const mx = 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2;
+    const my = 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2;
+    return { d, mx, my };
+  };
+
+  const edgeBadgeClass = (edge: WorkflowEdge) => {
+    if (edge.routeId === "true") {
+      return "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300";
+    }
+    if (edge.routeId === "false") {
+      return "border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300";
+    }
+    if (edge.isDefault || edge.routeId === "default") {
+      return "border-border bg-card/95 text-muted-foreground";
+    }
+    return "border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300";
+  };
+
   /* ── SVG connections ───────────────────────── */
   const renderConnections = () => {
-    if (nodes.length < 2) return null;
+    if (edges.length === 0) return null;
     return (
       <svg
         className="absolute inset-0 w-full h-full pointer-events-none"
         style={{ zIndex: 0, overflow: "visible" }}
       >
-        {nodes.slice(0, -1).map((node, i) => {
-          const next = nodes[i + 1];
-          const x1 = node.x + NODE_RADIUS;
-          const y1 = node.y;
-          const x2 = next.x - NODE_RADIUS;
-          const y2 = next.y;
-          const isActive = animatingLineIndex === i;
+        {edges.map((edge, i) => {
+          const geom = edgeGeometry(edge);
+          if (!geom) return null;
+          const isActive =
+            animatingEdgeId === edge.id || (!branched && animatingLineIndex === i);
           return (
-            <React.Fragment key={`conn-frag-${node.id}-${next.id}`}>
-              <line
-                x1={x1}
-                y1={y1}
-                x2={x2}
-                y2={y2}
+            <React.Fragment key={`conn-frag-${edge.id}`}>
+              <path
+                d={geom.d}
+                fill="none"
                 className={`dotted-connection ${isActive ? "active-path" : ""}`}
               />
               {isActive && (
                 <circle r="6" fill="#14F195" style={{ filter: "drop-shadow(0 0 6px #14F195)" }}>
-                  <animate attributeName="cx" from={x1} to={x2} dur="1.2s" repeatCount="indefinite" />
-                  <animate attributeName="cy" from={y1} to={y2} dur="1.2s" repeatCount="indefinite" />
+                  <animateMotion path={geom.d} dur="1.2s" repeatCount="indefinite" />
                 </circle>
               )}
             </React.Fragment>
@@ -377,57 +642,178 @@ const DraggableCanvas: React.FC = () => {
     );
   };
 
-  /* ── "+" buttons between nodes ─────────────── */
+  /* ── Edge pills, "+" buttons & branch outputs ─ */
   const renderAddButtons = () => {
-    const btns: React.ReactNode[] = [];
+    const controls: React.ReactNode[] = [];
 
-    for (let i = 0; i < nodes.length - 1; i++) {
-      const n1 = nodes[i];
-      const n2 = nodes[i + 1];
-      const mx = (n1.x + n2.x) / 2;
-      const my = (n1.y + n2.y) / 2;
-      btns.push(
-        <button
-          key={`add-${i}`}
-          type="button"
-          className="add-between-btn"
+    edges.forEach((edge) => {
+      const geom = edgeGeometry(edge);
+      if (!geom) return;
+      const routeText = edge.label || (edge.isDefault ? "Default" : edge.routeId);
+      controls.push(
+        <div
+          key={`edge-ctrl-${edge.id}`}
+          className="group/edge flex items-center gap-1"
           style={{
             position: "absolute",
-            left: mx - 20,
-            top: my - 20,
-            zIndex: 5,
+            left: geom.mx,
+            top: geom.my,
+            transform: "translate(-50%, -50%)",
+            zIndex: 6,
           }}
-          onClick={() => openPicker(i + 1)}
-          title="Insert step"
-          aria-label="Insert step"
         >
-          <Plus className="h-4 w-4" />
-        </button>
+          {routeText && (
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold shadow-sm backdrop-blur-sm ${edgeBadgeClass(edge)}`}
+            >
+              {routeText}
+            </span>
+          )}
+          <button
+            type="button"
+            className="add-between-btn"
+            onClick={() => openPickerForEdge(edge)}
+            title="Insertar paso en esta ruta"
+            aria-label="Insertar paso en esta ruta"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            className="flex h-6 w-6 items-center justify-center rounded-full border border-border/60 bg-background/90 text-muted-foreground opacity-0 shadow transition-opacity hover:border-destructive hover:text-destructive group-hover/edge:opacity-100 focus:opacity-100"
+            onClick={() => setFlowEdges(getFlowEdges().filter((e) => e.id !== edge.id))}
+            title="Desconectar ruta"
+            aria-label="Desconectar ruta"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>,
       );
-    }
+    });
 
-    if (nodes.length > 0) {
-      const last = nodes[nodes.length - 1];
-      btns.push(
-        <button
-          key="add-end"
-          type="button"
-          className="add-end-btn"
-          style={{
-            position: "absolute",
-            left: last.x + NODE_RADIUS + 10,
-            top: last.y - 20,
-            zIndex: 5,
-          }}
-          onClick={() => openPicker(nodes.length)}
-          title="Add step"
-          aria-label="Add step"
-        >
-          <Plus className="h-5 w-5" />
-        </button>
-      );
-    }
-    return btns;
+    nodes.forEach((node) => {
+      const outEdges = edges.filter((e) => e.source === node.id);
+
+      if (node.module.type === "if_else") {
+        const hasTrue = outEdges.some((e) => e.routeId === "true" || !e.routeId);
+        const hasFalse = outEdges.some((e) => e.routeId === "false");
+        if (!hasTrue) {
+          controls.push(
+            <button
+              key={`branch-true-${node.id}`}
+              type="button"
+              className="flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 shadow-sm transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
+              style={{ position: "absolute", left: node.x + NODE_RADIUS + 10, top: node.y - 36, zIndex: 5 }}
+              onClick={() =>
+                openPickerFromNode(node.id, {
+                  routeId: "true",
+                  label: String(node.params.trueLabel || "True"),
+                  yOffset: -115,
+                })
+              }
+              title="Añadir rama True"
+            >
+              <Plus className="h-3 w-3" />
+              {String(node.params.trueLabel || "True")}
+            </button>,
+          );
+        }
+        if (!hasFalse) {
+          controls.push(
+            <button
+              key={`branch-false-${node.id}`}
+              type="button"
+              className="flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-700 shadow-sm transition-colors hover:bg-rose-500/25 dark:text-rose-300"
+              style={{ position: "absolute", left: node.x + NODE_RADIUS + 10, top: node.y + 8, zIndex: 5 }}
+              onClick={() =>
+                openPickerFromNode(node.id, {
+                  routeId: "false",
+                  label: String(node.params.falseLabel || "False"),
+                  yOffset: 115,
+                })
+              }
+              title="Añadir rama False"
+            >
+              <Plus className="h-3 w-3" />
+              {String(node.params.falseLabel || "False")}
+            </button>,
+          );
+        }
+      } else if (node.module.type === "router") {
+        const nextMeta = nextRouteMetaForNode(node, outEdges);
+        controls.push(
+          <button
+            key={`branch-router-${node.id}`}
+            type="button"
+            className="flex items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-700 shadow-sm transition-colors hover:bg-sky-500/25 dark:text-sky-300"
+            style={{ position: "absolute", left: node.x + NODE_RADIUS + 10, top: node.y - 24, zIndex: 5 }}
+            onClick={() => openPickerFromNode(node.id, nextMeta)}
+            title="Añadir rama desde el Router"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Rama
+          </button>,
+        );
+      } else if (outEdges.length === 0) {
+        controls.push(
+          <button
+            key={`add-end-${node.id}`}
+            type="button"
+            className="add-end-btn"
+            style={{
+              position: "absolute",
+              left: node.x + NODE_RADIUS + 10,
+              top: node.y - 20,
+              zIndex: 5,
+            }}
+            onClick={() => openPickerFromNode(node.id)}
+            title="Añadir siguiente paso"
+            aria-label="Añadir siguiente paso"
+          >
+            <Plus className="h-5 w-5" />
+          </button>,
+        );
+      }
+
+      if (nodes.length > 1) {
+        controls.push(
+          <button
+            key={`link-node-${node.id}`}
+            type="button"
+            className={`flex h-7 w-7 items-center justify-center rounded-full border shadow-sm transition-colors ${
+              connectingFrom?.sourceId === node.id
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border/60 bg-background/90 text-muted-foreground hover:border-primary hover:text-primary"
+            }`}
+            style={{
+              position: "absolute",
+              left: node.x + NODE_RADIUS + 12,
+              top: node.y + (node.module.type === "if_else" ? 42 : 24),
+              zIndex: 5,
+            }}
+            onClick={() => {
+              if (connectingFrom?.sourceId === node.id) {
+                setConnectingFrom(null);
+                return;
+              }
+              const meta = nextRouteMetaForNode(node, edges);
+              setConnectingFrom({
+                sourceId: node.id,
+                routeId: meta.routeId,
+                label: meta.label,
+                isDefault: meta.isDefault,
+              });
+            }}
+            title="Conectar salida a otro nodo existente"
+            aria-label={`Conectar salida de ${node.module.name}`}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+          </button>,
+        );
+      }
+    });
+
+    return controls;
   };
 
   const vaultRequiredFor = (node: FlowNode) =>
@@ -476,7 +862,7 @@ const DraggableCanvas: React.FC = () => {
             <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center">
               <button
                 type="button"
-                onClick={() => openPicker(0)}
+                onClick={openRootPicker}
                 className="w-28 h-28 rounded-full bg-muted/60 border-2 border-dashed border-muted-foreground/40 flex items-center justify-center hover:border-primary hover:bg-muted transition-all animate-glow"
                 aria-label="Añadir el primer módulo"
               >
@@ -489,6 +875,25 @@ const DraggableCanvas: React.FC = () => {
           )}
         </div>
       </div>
+
+      {connectingFrom && (
+        <div className="absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-primary/40 bg-background/95 px-4 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-sm">
+          <span>
+            Selecciona el nodo destino para{" "}
+            <strong className="text-primary">
+              {nodeMap.get(connectingFrom.sourceId)?.module.name || "este nodo"}
+            </strong>
+            {connectingFrom.label ? ` (${connectingFrom.label})` : ""}
+          </span>
+          <button
+            type="button"
+            onClick={() => setConnectingFrom(null)}
+            className="rounded-full bg-muted px-2 py-0.5 text-[11px] hover:bg-muted/80"
+          >
+            Cancelar
+          </button>
+        </div>
+      )}
 
       {/* Mobile zoom controls float at the bottom-right of the canvas so the
           bottom toolbar stays compact. */}

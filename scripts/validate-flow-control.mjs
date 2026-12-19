@@ -19,6 +19,11 @@ import {
   resolveIteratorBlock,
 } from "../src/lib/flowControl.ts";
 import { resolveTemplates } from "../src/lib/template.ts";
+import {
+  executeWorkflowGraph,
+  normalizeWorkflowGraph,
+  isBranchedGraph,
+} from "../src/lib/graphFlow.ts";
 
 // Verificar paridad exacta de código entre src/lib y supabase/functions/_shared
 for (const [a, b] of [
@@ -324,4 +329,78 @@ assert.equal(
   'Procesados 2 ítems: [{"name":"SOL"},{"name":"USDC"}] (primero=SOL)',
 );
 
-console.log("Fase 1 + Fase 2 OK: condiciones, loops, iterator, array_aggregator, límites y paridad");
+// ── Fase 3: grafo con Router / If-Else / Merge ─────────────────────────────
+const graphWf = {
+  trigger: { type: "manual", params: {} },
+  nodes: [
+    { id: "t", kind: "trigger", type: "manual", params: {} },
+    { id: "r", kind: "step", type: "router", params: { mode: "all_matching", routes: [
+      { id:"r1", label:"Ruta A", left:"{{trigger.score}}", operator:">", right:"5" },
+      { id:"r2", label:"Ruta B", left:"{{trigger.score}}", operator:">", right:"9" },
+    ], defaultLabel:"Default" } },
+    { id: "a", kind: "step", type: "send_alert", params: { message: "A" } },
+    { id: "b", kind: "step", type: "send_alert", params: { message: "B" } },
+    { id: "m", kind: "step", type: "merge", params: { strategy: "combine" } },
+  ],
+  edges: [
+    { id:"e1", source:"t", target:"r", order:0 },
+    { id:"e2", source:"r", target:"a", routeId:"r1", label:"Ruta A", order:1 },
+    { id:"e3", source:"r", target:"b", routeId:"r2", label:"Ruta B", order:2 },
+    { id:"e4", source:"a", target:"m", order:3 },
+    { id:"e5", source:"b", target:"m", order:4 },
+  ],
+};
+const g = normalizeWorkflowGraph(graphWf);
+assert.equal(isBranchedGraph(g.nodes, g.edges), true);
+const gCtx = { trigger: { score: 10 }, steps: [], last: null, http: null };
+const gRes = await executeWorkflowGraph(g.nodes, g.edges, gCtx, {
+  resolveTemplates,
+  evaluateCondition,
+  runNode: async ({ node, nodeIndex, context }) => {
+    if (node.kind === "trigger") return {};
+    if (node.type === "send_alert") {
+      const out = { type: node.type, ok: true, nodeId: node.id, msg: node.params.message };
+      context.steps[nodeIndex] = out;
+      context.last = out;
+      return { output: out };
+    }
+    if (node.type === "merge") {
+      return { output: context.steps[nodeIndex] || context.last || null };
+    }
+    return {};
+  },
+});
+assert.equal(gRes.ok, true);
+assert.deepEqual(gRes.executedNodeIds, ["t","r","a","b","m"]);
+const mergeOut = gRes.finalContext.steps.find((s) => s?.type === "merge");
+assert.equal(mergeOut.count, 2);
+assert.equal(mergeOut.strategy, "combine");
+assert.equal(Array.isArray(mergeOut.items), true);
+assert.equal(mergeOut.items.length, 2);
+
+const ifWf = {
+  trigger: { type: "manual", params: {} },
+  nodes: [
+    { id:"t", kind:"trigger", type:"manual", params:{} },
+    { id:"if1", kind:"step", type:"if_else", params:{ left:"{{trigger.x}}", operator:"==", right:"1" } },
+    { id:"a", kind:"step", type:"send_alert", params:{} },
+    { id:"b", kind:"step", type:"send_alert", params:{} },
+  ],
+  edges: [
+    { id:"e1", source:"t", target:"if1", order:0 },
+    { id:"e2", source:"if1", target:"a", routeId:"true", label:"True", order:1 },
+    { id:"e3", source:"if1", target:"b", routeId:"false", label:"False", order:2 },
+  ],
+};
+const g2 = normalizeWorkflowGraph(ifWf);
+const r2 = await executeWorkflowGraph(g2.nodes, g2.edges, { trigger:{x:"2"}, steps:[], last:null }, {
+  resolveTemplates, evaluateCondition,
+  runNode: async ({ node, nodeIndex, context }) => {
+    if (node.kind === "trigger") return {};
+    const out = { type: node.type, ok:true, nodeId: node.id };
+    context.steps[nodeIndex] = out; context.last = out; return { output: out };
+  },
+});
+assert.deepEqual(r2.executedNodeIds, ["t","if1","b"]);
+
+console.log("Fase 1 + Fase 2 + Fase 3 OK: condiciones, loops, iterator, aggregator, router/if_else/merge y paridad");

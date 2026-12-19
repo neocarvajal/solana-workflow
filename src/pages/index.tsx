@@ -7,8 +7,8 @@ import { useWalletModal } from "@solana/wallet-adapter-react-ui";
 import { toast } from "sonner";
 import { useRouter } from 'next/router';
 import type { Workflow } from "@/lib/workflow";
-import { workflowToNodes } from "@/lib/workflow";
-import { setFlowNodes, setScenarioName, setWorkflowId, getSettings } from "@/lib/workflowStore";
+import { workflowToGraph } from "@/lib/workflow";
+import { setFlowGraph, setFlowNodes, setScenarioName, setWorkflowId, getSettings } from "@/lib/workflowStore";
 
 const EXAMPLES = [
   "Si el precio de SOL sube por arriba de $60, transfiere 1 USDC a mi recipient",
@@ -69,11 +69,11 @@ const Landing: React.FC = () => {
 
       const wf = data.workflow as Workflow;
 
-      const nodes = workflowToNodes(wf);
+      const graph = workflowToGraph(wf);
       // A generated workflow is always a new identity; never reuse the
       // workflow_id of the one that was previously open.
       setWorkflowId(null);
-      setFlowNodes(nodes);
+      setFlowGraph(graph.nodes, graph.edges);
       setScenarioName(wf.name || "My Scenario");
 
       toast.success("¡Workflow generado y cargado!");

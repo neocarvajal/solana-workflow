@@ -1,5 +1,5 @@
-import type { Workflow, FlowNode, ModuleDef } from "./workflow";
-import { nodesToWorkflow, workflowToNodes } from "./workflow";
+import type { Workflow, FlowNode, WorkflowEdge, ModuleDef } from "./workflow";
+import { nodesToWorkflow, workflowToGraph } from "./workflow";
 import {
   DEFAULT_EXECUTION_MODE,
   normalizeExecutionMode,
@@ -110,13 +110,17 @@ export function subscribeWorkflow(l: Listener) {
   return () => { listeners.delete(l); };
 }
 
-/* ── FlowNodes (canvas state) ─────────────────────────────── */
+/* ── FlowNodes & Edges (canvas graph state) ───────────────── */
 type NodesListener = (nodes: FlowNode[]) => void;
+type EdgesListener = (edges: WorkflowEdge[]) => void;
 let flowNodes: FlowNode[] = [];
+let flowEdges: WorkflowEdge[] = [];
 let scenarioName = "My Scenario";
 const nodesListeners = new Set<NodesListener>();
+const edgesListeners = new Set<EdgesListener>();
 
 export function getFlowNodes() { return flowNodes; }
+export function getFlowEdges() { return flowEdges; }
 export function getScenarioName() { return scenarioName; }
 
 export function setScenarioName(name: string) {
@@ -126,7 +130,40 @@ export function setScenarioName(name: string) {
 
 export function setFlowNodes(nodes: FlowNode[]) {
   flowNodes = nodes;
+  if (nodes.length === 0) {
+    flowEdges = [];
+    edgesListeners.forEach((l) => l(flowEdges));
+  } else {
+    const validIds = new Set(nodes.map((n) => n.id));
+    const filteredEdges = flowEdges.filter(
+      (edge) => validIds.has(edge.source) && validIds.has(edge.target) && edge.source !== edge.target,
+    );
+    if (filteredEdges.length !== flowEdges.length) {
+      flowEdges = filteredEdges;
+      edgesListeners.forEach((l) => l(flowEdges));
+    }
+  }
   nodesListeners.forEach((l) => l(flowNodes));
+  syncWorkflow();
+}
+
+export function setFlowEdges(edges: WorkflowEdge[]) {
+  const validIds = new Set(flowNodes.map((n) => n.id));
+  flowEdges = edges.filter(
+    (edge) => validIds.has(edge.source) && validIds.has(edge.target) && edge.source !== edge.target,
+  );
+  edgesListeners.forEach((l) => l(flowEdges));
+  syncWorkflow();
+}
+
+export function setFlowGraph(nodes: FlowNode[], edges: WorkflowEdge[]) {
+  flowNodes = nodes;
+  const validIds = new Set(nodes.map((n) => n.id));
+  flowEdges = edges.filter(
+    (edge) => validIds.has(edge.source) && validIds.has(edge.target) && edge.source !== edge.target,
+  );
+  nodesListeners.forEach((l) => l(flowNodes));
+  edgesListeners.forEach((l) => l(flowEdges));
   syncWorkflow();
 }
 
@@ -135,8 +172,13 @@ export function subscribeNodes(l: NodesListener) {
   return () => nodesListeners.delete(l);
 }
 
+export function subscribeEdges(l: EdgesListener) {
+  edgesListeners.add(l);
+  return () => edgesListeners.delete(l);
+}
+
 function syncWorkflow() {
-  const wf = nodesToWorkflow(scenarioName, flowNodes);
+  const wf = nodesToWorkflow(scenarioName, flowNodes, flowEdges);
   setWorkflow(wf);
 }
 
@@ -403,6 +445,20 @@ export function setAnimatingLineIndex(index: number) {
 export function subscribeAnimatingLine(l: AnimatingLineListener) {
   animatingLineListeners.add(l);
   return () => animatingLineListeners.delete(l);
+}
+
+type AnimatingEdgeListener = (edgeId: string | null) => void;
+let animatingEdgeId: string | null = null;
+const animatingEdgeListeners = new Set<AnimatingEdgeListener>();
+
+export function getAnimatingEdgeId() { return animatingEdgeId; }
+export function setAnimatingEdgeId(edgeId: string | null) {
+  animatingEdgeId = edgeId;
+  animatingEdgeListeners.forEach((l) => l(animatingEdgeId));
+}
+export function subscribeAnimatingEdge(l: AnimatingEdgeListener) {
+  animatingEdgeListeners.add(l);
+  return () => animatingEdgeListeners.delete(l);
 }
 
 /* ── Scheduled execution state ─────────────── */
@@ -747,8 +803,8 @@ export async function updateWorkflow(
 
   // Reload UI nodes to reflect the updated workflow
   try {
-    const freshNodes = workflowToNodes(cleanWorkflowJson);
-    setFlowNodes(freshNodes);
+    const freshGraph = workflowToGraph(cleanWorkflowJson);
+    setFlowGraph(freshGraph.nodes, freshGraph.edges);
   } catch (e) {
     console.error('[updateWorkflow] Failed to reload nodes after IPFS update:', e);
   }

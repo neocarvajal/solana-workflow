@@ -9,7 +9,7 @@ import {
   getWorkflow,
   getWorkflowId,
   rememberSavedWorkflow,
-  setFlowNodes,
+  setFlowGraph,
   setOnchainMeta,
   setScenarioName,
   setWorkflowId,
@@ -25,7 +25,7 @@ import {
   type AutomationIndex,
 } from "@/lib/automation";
 import { Switch } from "@/components/ui/switch";
-import { workflowToNodes, type Workflow } from "@/lib/workflow";
+import { workflowToGraph, type Workflow } from "@/lib/workflow";
 import { toast } from "sonner";
 
 interface OnchainWorkflowsSheetProps {
@@ -191,14 +191,14 @@ const OnchainWorkflowsSheet: React.FC<OnchainWorkflowsSheetProps> = ({ hideTrigg
         wf.schedule = wf.schedule || row.schedule;
       }
 
-      const nodes = workflowToNodes(wf);
-      if (nodes.length === 0) {
+      const graph = workflowToGraph(wf);
+      if (graph.nodes.length === 0) {
         throw new Error("El workflow no tiene nodos compatibles para cargar");
       }
 
       setWorkflowId(wf.workflowId || null);
       setScenarioName(wf.name);
-      setFlowNodes(nodes);
+      setFlowGraph(graph.nodes, graph.edges);
       setOnchainMeta({ cid: e.payload.cid, signature: e.signature, version: e.payload.version });
 
       const loaded = getWorkflow() || wf;

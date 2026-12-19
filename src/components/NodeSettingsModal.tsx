@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
   X, Trash2, Loader2, Send, AlertTriangle, Landmark,
-  ChevronDown, ExternalLink, ShieldCheck, CheckCircle2,
+  ChevronDown, ExternalLink, ShieldCheck, CheckCircle2, Plus, Link2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useWallet } from "@solana/wallet-adapter-react";
-import type { FlowNode } from "@/lib/workflow";
+import type { FlowNode, WorkflowEdge } from "@/lib/workflow";
+import { wouldCreateCycle, type RouterRule } from "@/lib/graphFlow";
 import {
   ALERT_PROVIDERS,
   getAlertProvider,
@@ -52,7 +53,9 @@ import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from 
 import {
   getExecutionFrequency,
   getExecutionMode,
+  getFlowEdges,
   getFlowNodes,
+  setFlowEdges,
   subscribeExecutionFrequency,
   subscribeExecutionMode,
 } from "@/lib/workflowStore";
@@ -378,6 +381,66 @@ const MODULE_FIELDS: Record<string, FieldDef[]> = {
     },
   ],
 
+  if_else: [
+    {
+      key: "left", label: "Valor a evaluar", type: "text",
+      placeholder: "{{http.status}}",
+      description: "Usa {{...}} para leer el contexto (ej. {{http.status}}, {{last.ok}}, {{item.active}}).",
+    },
+    {
+      key: "operator", label: "Operador", type: "select",
+      options: [
+        { value: "==", label: "Igual (==)" },
+        { value: "!=", label: "Distinto (!=)" },
+        { value: ">", label: "Mayor que (>)" },
+        { value: "<", label: "Menor que (<)" },
+        { value: "contains", label: "Contiene" },
+        { value: "exists", label: "Existe (no vacío)" },
+        { value: "truthy", label: "Es verdadero" },
+      ],
+    },
+    {
+      key: "right", label: "Valor de comparación", type: "text",
+      placeholder: "200",
+      showWhen: { key: "operator", equals: ["==", "!=", ">", "<", "contains"] },
+    },
+    {
+      key: "trueLabel", label: "Etiqueta rama True", type: "text",
+      placeholder: "True",
+    },
+    {
+      key: "falseLabel", label: "Etiqueta rama False", type: "text",
+      placeholder: "False",
+    },
+  ],
+
+  router: [
+    {
+      key: "mode", label: "Modo de evaluación", type: "select",
+      options: [
+        { value: "first_match", label: "Primera ruta que coincida (exclusivo)" },
+        { value: "all_matching", label: "Todas las rutas que coincidan (paralelo)" },
+      ],
+      description: "Si ninguna regla coincide, se sigue la ruta marcada como Default.",
+    },
+    {
+      key: "defaultLabel", label: "Etiqueta ruta Default", type: "text",
+      placeholder: "Default",
+    },
+  ],
+
+  merge: [
+    {
+      key: "strategy", label: "Estrategia de unión", type: "select",
+      options: [
+        { value: "first", label: "Primera ruta (orden determinista)" },
+        { value: "last", label: "Última ruta (orden determinista)" },
+        { value: "combine", label: "Combinar salidas en {{last.items}}" },
+      ],
+      description: "Espera a que todas las rutas activas lleguen (o se descarten) y continúa una sola vez. Publica detalles en {{merged}}.",
+    },
+  ],
+
   ai_decision: [
     { key: "prompt", label: "AI Prompt", type: "textarea", placeholder: "Analyze the data and decide next action.", description: "Instruction for the AI agent" },
   ],
@@ -503,6 +566,9 @@ const NodeSettingsModal: React.FC<{
   const [savingTelegram, setSavingTelegram] = useState(false);
   const [savePhase, setSavePhase] = useState<"idle" | "saved">("idle");
   const saveCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [edgesState, setEdgesState] = useState<WorkflowEdge[]>(() => getFlowEdges());
+  const [connectTargetId, setConnectTargetId] = useState<string>("");
+  const [connectRouteId, setConnectRouteId] = useState<string>("default");
 
   const nodeId = String(params.nodeKey || "").trim();
   const providerDef = getAlertProvider(emailProvider);
@@ -639,6 +705,126 @@ const NodeSettingsModal: React.FC<{
 
   const handleChange = (key: string, value: any) => {
     setParams((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const allCanvasNodes = getFlowNodes();
+  const outgoingEdges = edgesState.filter((edge) => edge.source === node.id);
+  const routerRules: RouterRule[] = Array.isArray(params.routes)
+    ? (params.routes as RouterRule[])
+    : [];
+
+  const routeOptionsForNode = React.useMemo(() => {
+    if (node.module.type === "if_else") {
+      return [
+        { value: "true", label: String(params.trueLabel || "True"), isDefault: false },
+        { value: "false", label: String(params.falseLabel || "False"), isDefault: false },
+      ];
+    }
+    if (node.module.type === "router") {
+      return [
+        ...routerRules.map((r, idx) => ({
+          value: r.id || `route-${idx + 1}`,
+          label: r.label || r.id || `Ruta ${idx + 1}`,
+          isDefault: false,
+        })),
+        {
+          value: "default",
+          label: String(params.defaultLabel || "Default"),
+          isDefault: true,
+        },
+      ];
+    }
+    return [];
+  }, [node.module.type, params.trueLabel, params.falseLabel, params.defaultLabel, routerRules]);
+
+  useEffect(() => {
+    if (routeOptionsForNode.length > 0 && !routeOptionsForNode.some((o) => o.value === connectRouteId)) {
+      setConnectRouteId(routeOptionsForNode[0].value);
+    }
+  }, [routeOptionsForNode, connectRouteId]);
+
+  const handleAddRouterRule = () => {
+    const nextNum = routerRules.length + 1;
+    const nextRule: RouterRule = {
+      id: `route-${Date.now().toString(36)}-${nextNum}`,
+      label: `Ruta ${nextNum}`,
+      left: "{{http.status}}",
+      operator: "==",
+      right: "200",
+    };
+    handleChange("routes", [...routerRules, nextRule]);
+  };
+
+  const handleUpdateRouterRule = (idx: number, patch: Partial<RouterRule>) => {
+    const next = routerRules.map((rule, i) => (i === idx ? { ...rule, ...patch } : rule));
+    handleChange("routes", next);
+  };
+
+  const handleRemoveRouterRule = (idx: number) => {
+    const removed = routerRules[idx];
+    const next = routerRules.filter((_, i) => i !== idx);
+    handleChange("routes", next);
+    if (removed?.id) {
+      const nextEdges = edgesState.map((edge) =>
+        edge.source === node.id && edge.routeId === removed.id
+          ? { ...edge, routeId: "default", label: String(params.defaultLabel || "Default"), isDefault: true }
+          : edge,
+      );
+      setEdgesState(nextEdges);
+      setFlowEdges(nextEdges);
+    }
+  };
+
+  const handleConnectExistingNode = () => {
+    if (!connectTargetId) return;
+    if (wouldCreateCycle(edgesState, node.id, connectTargetId)) {
+      toast.error("No se puede conectar: crearía un ciclo en el flujo.");
+      return;
+    }
+    const alreadyExists = edgesState.some(
+      (e) => e.source === node.id && e.target === connectTargetId,
+    );
+    if (alreadyExists) {
+      toast.error("Ya existe una conexión hacia ese nodo.");
+      return;
+    }
+    const selectedRoute = routeOptionsForNode.find((o) => o.value === connectRouteId);
+    const newEdge: WorkflowEdge = {
+      id: `e-${node.id}-${connectTargetId}-${Date.now().toString(36)}`,
+      source: node.id,
+      target: connectTargetId,
+      routeId: selectedRoute ? selectedRoute.value : undefined,
+      label: selectedRoute ? selectedRoute.label : undefined,
+      isDefault: selectedRoute ? selectedRoute.isDefault : false,
+      order: edgesState.length,
+    };
+    const nextEdges = [...edgesState, newEdge];
+    setEdgesState(nextEdges);
+    setFlowEdges(nextEdges);
+    setConnectTargetId("");
+    toast.success("Conexión agregada");
+  };
+
+  const handleEdgeRouteChange = (edgeId: string, nextRouteId: string) => {
+    const opt = routeOptionsForNode.find((o) => o.value === nextRouteId);
+    const nextEdges = edgesState.map((edge) =>
+      edge.id === edgeId
+        ? {
+          ...edge,
+          routeId: opt ? opt.value : nextRouteId,
+          label: opt ? opt.label : nextRouteId,
+          isDefault: Boolean(opt?.isDefault),
+        }
+        : edge,
+    );
+    setEdgesState(nextEdges);
+    setFlowEdges(nextEdges);
+  };
+
+  const handleRemoveOutgoingEdge = (edgeId: string) => {
+    const nextEdges = edgesState.filter((edge) => edge.id !== edgeId);
+    setEdgesState(nextEdges);
+    setFlowEdges(nextEdges);
   };
 
   const handleSaveProvider = async () => {
@@ -1002,6 +1188,194 @@ const NodeSettingsModal: React.FC<{
                 {node.module.type === "array_aggregator" ? (String(params.outputKey || "").trim() || "aggregated") : "aggregated"}
                 {"}}"} y {"{{steps.n.items}}"}.
               </p>
+            </section>
+          )}
+
+          {node.module.type === "router" && (
+            <section className="mt-4 rounded-xl border border-sky-500/30 bg-sky-500/5 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-foreground">
+                    Reglas de rutas
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-muted-foreground">
+                    Cada regla define una condición sobre el contexto. Asigna las salidas abajo o desde el canvas.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleAddRouterRule}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-600 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Regla
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-2.5">
+                {routerRules.map((rule, idx) => (
+                  <div key={rule.id || idx} className="rounded-lg border border-border/50 bg-background/70 p-2.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={rule.label ?? ""}
+                        onChange={(e) => handleUpdateRouterRule(idx, { label: e.target.value })}
+                        placeholder={`Ruta ${idx + 1}`}
+                        className="min-w-0 flex-1 rounded-md border border-border/40 bg-muted/50 px-2.5 py-1.5 text-xs font-medium text-foreground"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRouterRule(idx)}
+                        className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                        title="Eliminar regla"
+                        aria-label="Eliminar regla"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <input
+                        type="text"
+                        value={String(rule.left ?? "")}
+                        onChange={(e) => handleUpdateRouterRule(idx, { left: e.target.value })}
+                        placeholder="{{http.status}}"
+                        className="rounded-md border border-border/40 bg-muted/50 px-2.5 py-1.5 text-xs text-foreground"
+                      />
+                      <select
+                        value={String(rule.operator || "==")}
+                        onChange={(e) => handleUpdateRouterRule(idx, { operator: e.target.value })}
+                        className="rounded-md border border-border/40 bg-muted/50 px-2 py-1.5 text-xs text-foreground"
+                      >
+                        <option value="==">Igual (==)</option>
+                        <option value="!=">Distinto (!=)</option>
+                        <option value=">">Mayor (&gt;)</option>
+                        <option value="<">Menor (&lt;)</option>
+                        <option value="contains">Contiene</option>
+                        <option value="exists">Existe</option>
+                        <option value="truthy">Verdadero</option>
+                      </select>
+                      {!["exists", "truthy"].includes(String(rule.operator || "==")) && (
+                        <input
+                          type="text"
+                          value={String(rule.right ?? "")}
+                          onChange={(e) => handleUpdateRouterRule(idx, { right: e.target.value })}
+                          placeholder="200"
+                          className="rounded-md border border-border/40 bg-muted/50 px-2.5 py-1.5 text-xs text-foreground"
+                        />
+                      )}
+                    </div>
+                  </div>
+                ))}
+                {routerRules.length === 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    Sin reglas configuradas: siempre seguirá la ruta Default.
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
+          {(node.module.type === "router" || node.module.type === "if_else" || node.module.type === "merge") && (
+            <section className="mt-3 rounded-lg border border-border/40 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+              <p className="font-medium text-foreground">Contexto de ramas y unión</p>
+              <p className="mt-1">
+                {node.module.type === "merge"
+                  ? "Merge une rutas activas y publica {{merged.count}}, {{merged.selectedRoute}}, {{merged.branches}} y {{merged.items}}."
+                  : "Cada rama hereda el contexto actual; con Merge puedes unir varias ramas antes de continuar."}
+              </p>
+            </section>
+          )}
+
+          {allCanvasNodes.length > 1 && (
+            <section className="mt-4 rounded-xl border border-border/40 bg-muted/20 p-3">
+              <div className="flex items-center gap-2">
+                <Link2 className="h-3.5 w-3.5 text-muted-foreground" />
+                <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                  Conexiones de salida
+                </p>
+              </div>
+              {outgoingEdges.length > 0 ? (
+                <div className="mt-2 space-y-2">
+                  {outgoingEdges.map((edge) => {
+                    const targetNode = allCanvasNodes.find((n) => n.id === edge.target);
+                    return (
+                      <div
+                        key={edge.id}
+                        className="flex flex-wrap items-center gap-2 rounded-lg border border-border/40 bg-background/60 px-2.5 py-2 text-xs"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                          → {targetNode ? targetNode.module.name : edge.target}
+                        </span>
+                        {routeOptionsForNode.length > 0 && (
+                          <select
+                            value={edge.isDefault ? "default" : (edge.routeId || routeOptionsForNode[0].value)}
+                            onChange={(e) => handleEdgeRouteChange(edge.id, e.target.value)}
+                            className="rounded-md border border-border/40 bg-muted/50 px-2 py-1 text-xs text-foreground"
+                          >
+                            {routeOptionsForNode.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveOutgoingEdge(edge.id)}
+                          className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
+                          title="Quitar conexión"
+                          aria-label="Quitar conexión"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  Sin conexiones de salida. Añade una rama desde el canvas o conecta a un nodo existente abajo.
+                </p>
+              )}
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <select
+                  value={connectTargetId}
+                  onChange={(e) => setConnectTargetId(e.target.value)}
+                  className="min-w-[140px] flex-1 rounded-lg border border-border/40 bg-muted/50 px-2.5 py-2 text-xs text-foreground"
+                >
+                  <option value="">Conectar a nodo existente…</option>
+                  {allCanvasNodes
+                    .filter((candidate) => candidate.id !== node.id && candidate.module.kind !== "trigger")
+                    .map((candidate, idx) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.module.name} (#{idx + 1})
+                      </option>
+                    ))}
+                </select>
+                {routeOptionsForNode.length > 0 && (
+                  <select
+                    value={connectRouteId}
+                    onChange={(e) => setConnectRouteId(e.target.value)}
+                    className="rounded-lg border border-border/40 bg-muted/50 px-2.5 py-2 text-xs text-foreground"
+                  >
+                    {routeOptionsForNode.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={handleConnectExistingNode}
+                  disabled={!connectTargetId}
+                  className="inline-flex items-center gap-1 rounded-lg bg-primary/15 px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/25 disabled:opacity-40"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Conectar
+                </button>
+              </div>
             </section>
           )}
 

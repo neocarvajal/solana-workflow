@@ -9,6 +9,13 @@ import {
   normalizeAggregatorParams,
   type LoopState,
 } from "../_shared/flowControl.ts";
+import {
+  executeWorkflowGraph,
+  isBranchedGraph,
+  normalizeWorkflowGraph,
+  orderLinearGraphNodes,
+  type WorkflowNodeData,
+} from "../_shared/graphFlow.ts";
 import { vaultScopeId } from "../_shared/vault.ts";
 import {
   assetToBaseUnits,
@@ -98,6 +105,16 @@ type Workflow = {
   workflowId?: string;
   trigger: { type: string; params: Record<string, any> };
   steps: Step[];
+  nodes?: WorkflowNodeData[];
+  edges?: Array<{
+    id: string;
+    source: string;
+    target: string;
+    routeId?: string;
+    label?: string;
+    isDefault?: boolean;
+    order?: number;
+  }>;
 };
 
 Deno.serve(async (req) => {
@@ -238,22 +255,69 @@ Deno.serve(async (req) => {
     if (!triggered) {
       logs.push({ result: "condition_not_met" });
     } else {
-      executionContext.steps[0] = { type: t.type, kind: "trigger", ok: true, data: { ...(triggerData || {}) } };
-      executionContext.last = executionContext.steps[0];
-      // El índice es dinámico: Repeaters/Iterators vuelven al inicio del bloque y los If
-      // detienen el flujo o saltan al final del bloque vigente.
-      const cursor = new FlowCursor(workflow.steps.length);
-      while (!cursor.done && !stopProcessing) {
-        const stepIndex = cursor.index;
-        const step = workflow.steps[stepIndex];
-        executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
-        if (cursor.hasItem) {
+      const normalizedGraph = normalizeWorkflowGraph(workflow as any);
+      const triggerNode = normalizedGraph.nodes.find((n) => n.kind === "trigger") || normalizedGraph.nodes[0];
+      const stepNodes = triggerNode
+        ? normalizedGraph.nodes.filter((n) => n.id !== triggerNode.id)
+        : normalizedGraph.nodes;
+      // Keep legacy step descriptors for Repeater/Iterator block resolution.
+      const workflowSteps = stepNodes.map((n) => ({ type: n.type, params: n.params || {} }));
+
+      if (triggerNode) {
+        executionContext.steps[0] = { type: triggerNode.type, kind: "trigger", ok: true, data: { ...(triggerData || {}) } };
+        executionContext.last = executionContext.steps[0];
+      }
+
+      const executeStep = async (
+        stepIndex: number,
+        step: Step,
+        cursor: FlowCursor | null,
+        opts?: { stopBranchOnConditionFail?: boolean },
+      ) => {
+        executionContext.loop = cursor?.loop ? { ...cursor.loop } : null;
+        if (cursor?.hasItem) {
           executionContext.item = cursor.item;
         } else {
           delete executionContext.item;
         }
         try {
-          if (step.type === "repeater") {
+          if (step.type === "router") {
+            const stepOut = executionContext.steps[stepIndex] as Record<string, any> | undefined;
+            logs.push({
+              step: "router",
+              stepIndex,
+              ok: true,
+              mode: stepOut?.mode,
+              matchedRoutes: stepOut?.matchedRoutes || [],
+              usedDefault: Boolean(stepOut?.usedDefault),
+              takenRoutes: stepOut?.takenRoutes || [],
+            });
+            return;
+          } else if (step.type === "if_else") {
+            const stepOut = executionContext.steps[stepIndex] as Record<string, any> | undefined;
+            logs.push({
+              step: "if_else",
+              stepIndex,
+              ok: true,
+              branch: stepOut?.branch,
+              conditionMet: Boolean(stepOut?.conditionMet),
+              reason: stepOut?.reason,
+              takenRoutes: stepOut?.takenRoutes || [],
+            });
+            return;
+          } else if (step.type === "merge") {
+            const stepOut = executionContext.steps[stepIndex] as Record<string, any> | undefined;
+            logs.push({
+              step: "merge",
+              stepIndex,
+              ok: true,
+              strategy: stepOut?.strategy,
+              count: stepOut?.count,
+              selectedRoute: stepOut?.selectedRoute,
+            });
+            return;
+          } else if (step.type === "repeater") {
+            if (!cursor) throw new Error("El Repeater requiere ejecución lineal.");
             const setup = cursor.enterRepeat(step.params);
             if (!setup) {
               logs.push({
@@ -279,13 +343,14 @@ Deno.serve(async (req) => {
               });
             }
           } else if (step.type === "iterator") {
+            if (!cursor) throw new Error("El Iterator requiere ejecución lineal.");
             const resolvedSource = resolveTemplates(step.params?.source ?? "", executionContext);
-            const entry = cursor.enterIterator(workflow.steps, resolvedSource, step.params);
+            const entry = cursor.enterIterator(workflowSteps, resolvedSource, step.params);
             const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
 
             if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
               const aggIdx = entry.block.aggregatorIndex;
-              const aggConfig = normalizeAggregatorParams(workflow.steps[aggIdx]?.params || {});
+              const aggConfig = normalizeAggregatorParams(workflowSteps[aggIdx]?.params || {});
               executionContext[aggConfig.outputKey] = [];
               executionContext.steps[aggIdx] = {
                 type: "array_aggregator",
@@ -387,7 +452,11 @@ Deno.serve(async (req) => {
               ? step.params.value
               : "{{last}}";
             const resolvedValue = resolveTemplates(rawValue, executionContext);
-            const items = cursor.recordAggregate(stepIndex, resolvedValue, { skipEmpty: aggConfig.skipEmpty });
+            const items = cursor
+              ? cursor.recordAggregate(stepIndex, resolvedValue, { skipEmpty: aggConfig.skipEmpty })
+              : (aggConfig.skipEmpty && (resolvedValue === undefined || resolvedValue === null || resolvedValue === "")
+                ? []
+                : [resolvedValue]);
             executionContext[aggConfig.outputKey] = items;
             const stepOutput = {
               type: "array_aggregator",
@@ -448,7 +517,11 @@ Deno.serve(async (req) => {
               loop: stepOutput.loop,
             });
             if (!evaluation.conditionMet) {
-              cursor.onConditionFail(evaluation.onFail);
+              if (cursor) {
+                cursor.onConditionFail(evaluation.onFail);
+              } else if (evaluation.onFail === "stop" && opts?.stopBranchOnConditionFail) {
+                executionContext.__stopBranch = true;
+              }
               logs.push({
                 step: "condition", stepIndex, skipped: true,
                 reason: evaluation.onFail === "stop" ? "condition_not_met_stop" : "condition_not_met_skip",
@@ -458,6 +531,7 @@ Deno.serve(async (req) => {
               });
             }
           } else if (step.type === "send_transaction") {
+
             const requestedAsset = String(step.params.asset || "SOL").toUpperCase();
             const payload = { to: step.params.to, amount: step.params.amount, asset: requestedAsset };
             if (financialAutomation) {
@@ -1000,21 +1074,75 @@ Deno.serve(async (req) => {
 
           // Publica la salida del paso en el contexto para plantillas {{steps.n...}} / {{last...}}.
           if (!executionContext.steps[stepIndex]) {
-            const matching = [...logs].reverse().find((entry) => entry?.step === step.type);
+            const matching = [...logs].reverse().find((entry) => entry?.step === step.type && entry?.stepIndex === stepIndex);
             if (matching) {
               const stepOutput = { ...matching, type: step.type, stepIndex };
               executionContext.steps[stepIndex] = stepOutput;
               executionContext.last = stepOutput;
             }
           }
-          cursor.advance();
         } catch (e) {
           logs.push({ step: step.type, stepIndex, error: String(e) });
           blockStep(stepIndex);
         }
+      };
+
+      const runLinear = async (nodes: WorkflowNodeData[], indexById?: Map<string, number>) => {
+        const descriptors = nodes.map((n) => ({ type: n.type, params: n.params || {} }));
+        const cursor = new FlowCursor(nodes.length);
+        while (!cursor.done && !stopProcessing) {
+          const localIdx = cursor.index;
+          const node = nodes[localIdx];
+          const globalIdx = indexById?.get(node.id) ?? localIdx;
+          await executeStep(globalIdx, { type: node.type, params: node.params || {} }, cursor);
+          cursor.advance();
+        }
+      };
+
+      const branched = isBranchedGraph(normalizedGraph.nodes, normalizedGraph.edges);
+      if (!branched) {
+        const ordered = orderLinearGraphNodes(stepNodes, normalizedGraph.edges);
+        await runLinear(ordered);
+      } else {
+        const graphRes = await executeWorkflowGraph(normalizedGraph.nodes, normalizedGraph.edges, executionContext, {
+          resolveTemplates,
+          evaluateCondition,
+          runNode: async ({ node, nodeIndex, context }) => {
+            // Sync shared context reference for legacy code paths.
+            for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
+            Object.assign(executionContext, context);
+            if (node.kind === "trigger") return {};
+            await executeStep(nodeIndex - 1, { type: node.type, params: node.params || {} }, null, { stopBranchOnConditionFail: true });
+            const stopBranch = Boolean((executionContext as any).__stopBranch);
+            delete (executionContext as any).__stopBranch;
+            // Sync back
+            for (const k of Object.keys(context as any)) delete (context as any)[k];
+            Object.assign(context as any, executionContext);
+            return {
+              stopBranch,
+              abortWorkflow: stopProcessing,
+              error: stopProcessing ? `El paso ${failedStepIndex ?? nodeIndex - 1} falló.` : undefined,
+            };
+          },
+          runLinearSegment: async ({ segmentNodes, nodeIndices, context }) => {
+            for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
+            Object.assign(executionContext, context);
+            const flowSegment = segmentNodes.filter((n) => n.kind !== "trigger");
+            const adjusted = new Map<string, number>();
+            nodeIndices.forEach((idx, id) => adjusted.set(id, idx - 1));
+            await runLinear(flowSegment, adjusted);
+            for (const k of Object.keys(context as any)) delete (context as any)[k];
+            Object.assign(context as any, executionContext);
+            return { context, abortWorkflow: stopProcessing, error: stopProcessing ? "El bloque de flujo falló." : undefined };
+          },
+        });
+        if (!graphRes.ok && !stopProcessing) {
+          logs.push({ step: "graph", ok: false, error: graphRes.error });
+        }
+        for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
+        Object.assign(executionContext, graphRes.finalContext as any);
       }
     }
-
     const txSignature =
       logs.find(
         (entry) =>

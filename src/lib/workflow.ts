@@ -1,6 +1,6 @@
 import {
-  Activity, Bell, Braces, Clock, Combine, Droplets, Gift, GitBranch, Globe, LineChart,
-  ListOrdered, Repeat2, Send, Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
+  Activity, Bell, Braces, Clock, Combine, Droplets, Gift, GitBranch, GitFork, GitMerge, Globe, LineChart,
+  ListOrdered, Repeat2, Route, Send, Sparkles, Webhook, ArrowLeftRight, type LucideIcon,
 } from "lucide-react";
 
 import {
@@ -13,6 +13,11 @@ import {
   setWorkflowId,
 } from "@/lib/workflowStore";
 import { scheduleToSeconds, type ExecutionMode } from "@/lib/schedule";
+import {
+  normalizeWorkflowGraph,
+  type WorkflowEdgeData,
+  type WorkflowNodeData,
+} from "@/lib/graphFlow";
 
 export type TriggerType =
   | "price_monitor" | "schedule" | "webhook" | "dexscreener_pair" | "raydium_pool";
@@ -20,9 +25,14 @@ export type StepType =
   | "send_transaction" | "send_alert" | "http_request"
   | "ai_decision" | "dexscreener_lookup" | "swap"
   | "raydium_lookup" | "clmm_position" | "harvest_rewards"
-  | "condition" | "repeater" | "iterator" | "array_aggregator";
+  | "condition" | "repeater" | "iterator" | "array_aggregator"
+  | "router" | "if_else" | "merge";
+
+export type WorkflowNode = WorkflowNodeData;
+export type WorkflowEdge = WorkflowEdgeData;
 
 export interface Workflow {
+  version?: 1 | 2;
   name: string;
   schedule?: string;
   scheduleSeconds?: number;
@@ -30,6 +40,8 @@ export interface Workflow {
   workflowId?: string;
   trigger: { type: TriggerType; params: Record<string, any> };
   steps: { type: StepType; params: Record<string, any> }[];
+  nodes?: WorkflowNode[];
+  edges?: WorkflowEdge[];
 }
 
 export interface ModuleDef {
@@ -123,6 +135,24 @@ export const STEP_MODULES: ModuleDef[] = [
     defaultParams: { value: "{{last}}", outputKey: "aggregated", skipEmpty: false }
   },
   {
+    type: "router", kind: "step", name: "Router", description: "Enruta el flujo a múltiples ramas según reglas sobre el contexto", color: "#0EA5E9", icon: Route,
+    defaultParams: {
+      mode: "first_match",
+      routes: [
+        { id: "route-1", label: "Ruta 1", left: "{{http.status}}", operator: "==", right: "200" },
+      ],
+      defaultLabel: "Default",
+    }
+  },
+  {
+    type: "if_else", kind: "step", name: "If / Else", description: "Divide el flujo en dos ramas: True o False", color: "#F97316", icon: GitFork,
+    defaultParams: { left: "{{last.ok}}", operator: "truthy", right: "", trueLabel: "True", falseLabel: "False" }
+  },
+  {
+    type: "merge", kind: "step", name: "Merge", description: "Une varias ramas y continúa de forma determinista", color: "#14B8A6", icon: GitMerge,
+    defaultParams: { strategy: "first" }
+  },
+  {
     type: "ai_decision", kind: "step", name: "AI Agent", description: "Razonamiento del AI Agent con LLM", color: "#10A37F", icon: Sparkles,
     defaultParams: { prompt: "Analyze the data and decide next action." }
   },
@@ -162,9 +192,8 @@ const NODE_SPACING_X = 220;
 const START_X = 200;
 const START_Y = 300;
 
-export function workflowToNodes(wf: Workflow): FlowNode[] {
+export function workflowToGraph(wf: Workflow): { nodes: FlowNode[]; edges: WorkflowEdge[] } {
   const nodes: FlowNode[] = [];
-  let idx = 0;
   if (wf.schedule) {
     setExecutionFrequency(wf.schedule, { sync: false });
   }
@@ -218,34 +247,38 @@ export function workflowToNodes(wf: Workflow): FlowNode[] {
     return cleanParams;
   };
 
-  const t = moduleFor(wf.trigger.type);
+  const normalizedGraph = normalizeWorkflowGraph(wf);
+  const validNodeIds = new Set<string>();
+  let stepOrder = 0;
 
-  if (t) {
-    const pos = wf.trigger.params?._pos;
+  normalizedGraph.nodes.forEach((graphNode, idx) => {
+    const mod = moduleFor(graphNode.type);
+    if (!mod) return;
+    const isTrigger = mod.kind === "trigger" || graphNode.kind === "trigger";
+    const pos = graphNode.position || graphNode.params?._pos;
+    const currentStepIdx = isTrigger ? -1 : stepOrder++;
     nodes.push({
-      id: `n-${Date.now()}-trig`,
-      module: t,
-      params: normalize(t, wf.trigger.params),
-      x: pos?.x ?? START_X + idx * NODE_SPACING_X,
-      y: pos?.y ?? START_Y,
+      id: graphNode.id,
+      module: mod,
+      params: normalize(mod, graphNode.params, currentStepIdx),
+      x: typeof pos?.x === "number" ? pos.x : START_X + idx * NODE_SPACING_X,
+      y: typeof pos?.y === "number" ? pos.y : START_Y,
     });
-    idx++;
-  }
-  wf.steps.forEach((s, i) => {
-    const m = moduleFor(s.type);
-    if (m) {
-      const pos = s.params?._pos;
-      nodes.push({
-        id: `n-${Date.now()}-${i}`,
-        module: m,
-        params: normalize(m, s.params, i),
-        x: pos?.x ?? START_X + idx * NODE_SPACING_X,
-        y: pos?.y ?? START_Y,
-      });
-      idx++;
-    }
+    validNodeIds.add(graphNode.id);
   });
-  return nodes;
+
+  const edges: WorkflowEdge[] = normalizedGraph.edges
+    .filter((edge) => validNodeIds.has(edge.source) && validNodeIds.has(edge.target))
+    .map((edge, idx) => ({
+      ...edge,
+      order: typeof edge.order === "number" ? edge.order : idx,
+    }));
+
+  return { nodes, edges };
+}
+
+export function workflowToNodes(wf: Workflow): FlowNode[] {
+  return workflowToGraph(wf).nodes;
 }
 
 /** Cadence is global now; legacy node-level values must not be published. */
@@ -256,25 +289,55 @@ function withoutLegacyCadence(params: Record<string, any>): Record<string, any> 
   return clean;
 }
 
-export function nodesToWorkflow(name: string, nodes: FlowNode[]): Workflow | null {
+export function nodesToWorkflow(
+  name: string,
+  nodes: FlowNode[],
+  edges?: WorkflowEdge[],
+): Workflow | null {
   if (nodes.length === 0) return null;
-  const [first, ...rest] = nodes;
-  if (first.module.kind !== "trigger") return null;
+  const triggerNode = nodes.find((n) => n.module.kind === "trigger") || nodes[0];
+  if (triggerNode.module.kind !== "trigger") return null;
+  const rest = nodes.filter((n) => n.id !== triggerNode.id);
+  const validIds = new Set(nodes.map((n) => n.id));
+  const cleanEdges: WorkflowEdge[] = Array.isArray(edges)
+    ? edges
+      .filter((edge) => validIds.has(edge.source) && validIds.has(edge.target) && edge.source !== edge.target)
+      .map((edge, idx) => ({
+        ...edge,
+        order: typeof edge.order === "number" ? edge.order : idx,
+      }))
+    : nodes.slice(0, -1).map((node, idx) => ({
+      id: `e-${node.id}-${nodes[idx + 1].id}`,
+      source: node.id,
+      target: nodes[idx + 1].id,
+      order: idx,
+    }));
+
   const schedule = getExecutionFrequency();
+  const orderedNodes = [triggerNode, ...rest];
   return {
+    version: 2,
     name,
     schedule,
     scheduleSeconds: scheduleToSeconds(schedule),
     executionMode: getExecutionMode(),
     workflowId: getWorkflowId(),
     trigger: {
-      type: first.module.type as TriggerType,
-      params: { ...withoutLegacyCadence(first.params), _pos: { x: first.x, y: first.y } },
+      type: triggerNode.module.type as TriggerType,
+      params: { ...withoutLegacyCadence(triggerNode.params), _pos: { x: triggerNode.x, y: triggerNode.y } },
     },
     steps: rest.map((n) => ({
       type: n.module.type as StepType,
       params: { ...withoutLegacyCadence(n.params), _pos: { x: n.x, y: n.y } },
     })),
+    nodes: orderedNodes.map((n) => ({
+      id: n.id,
+      kind: n.module.kind,
+      type: n.module.type,
+      params: withoutLegacyCadence(n.params),
+      position: { x: n.x, y: n.y },
+    })),
+    edges: cleanEdges,
   };
 }
 

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
-import { getSavedWorkflows, deleteWorkflow, SavedWorkflow, setScenarioName, setFlowNodes } from "@/lib/workflowStore";
-import { workflowToNodes } from "@/lib/workflow";
+import { getSavedWorkflows, deleteWorkflow, SavedWorkflow, setScenarioName, setFlowGraph } from "@/lib/workflowStore";
+import { workflowToGraph } from "@/lib/workflow";
 import Link from "next/link";
 import { useRouter } from 'next/router';
 import { useWallet } from "@solana/wallet-adapter-react";
@@ -134,8 +134,8 @@ const WorkflowDashboard: React.FC = () => {
 
   const handleEdit = (wf: SavedWorkflow) => {
     setScenarioName(wf.name);
-    const nodes = workflowToNodes(wf.workflow);
-    setFlowNodes(nodes);
+    const graph = workflowToGraph(wf.workflow);
+    setFlowGraph(graph.nodes, graph.edges);
     router.push({
       pathname: "/dashboard",
       query: { id: wf.id }

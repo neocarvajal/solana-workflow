@@ -24,11 +24,11 @@ import {
   setAutomationActive,
   type WorkflowAutomationRow,
 } from '@/lib/automation';
-import { workflowToNodes, nodesToWorkflow } from "@/lib/workflow";
+import { workflowToGraph, nodesToWorkflow } from "@/lib/workflow";
 import {
-  getWorkflow, getOnchainMeta, setOnchainMeta, setScenarioName, setFlowNodes, updateWorkflow,
-  getFlowNodes, getCanvasScale, setCanvasScale, subscribeScale, getScenarioName,
-  setRunningNodeId, setAnimatingLineIndex, setErrorNodeId, saveWorkflow, saveLocalOnly,
+  getWorkflow, getOnchainMeta, setOnchainMeta, setScenarioName, setFlowNodes, setFlowGraph, updateWorkflow,
+  getFlowNodes, getFlowEdges, getCanvasScale, setCanvasScale, subscribeScale, getScenarioName,
+  setRunningNodeId, setAnimatingLineIndex, setAnimatingEdgeId, setErrorNodeId, saveWorkflow, saveLocalOnly,
   rememberSavedWorkflow, getSavedWorkflows,
   getExecutionFrequency, subscribeExecutionFrequency,
   getExecutionMode, subscribeExecutionMode,
@@ -58,6 +58,11 @@ import {
   normalizeAggregatorParams,
   type LoopState,
 } from "@/lib/flowControl";
+import {
+  executeWorkflowGraph,
+  isBranchedGraph,
+  orderLinearGraphNodes,
+} from "@/lib/graphFlow";
 
 const MAINNET_ACK_KEY = "solflows_mainnet_publish_warning_ack";
 const UNSUPPORTED_ASSET_ACK_KEY = "solflows_unsupported_asset_publish_ack_v1";
@@ -249,7 +254,8 @@ const BottomToolbar: React.FC = () => {
       setEditingId(found.pinataId || found.id);
       setWorkflowId(found.workflow.workflowId || found.workflowId || found.id);
       setScenarioName(found.name);
-      setFlowNodes(workflowToNodes(found.workflow));
+      const graph = workflowToGraph(found.workflow);
+      setFlowGraph(graph.nodes, graph.edges);
       void loadActivation();
     } else {
       console.warn("Workflow not found for the provided ID");
@@ -272,11 +278,14 @@ const BottomToolbar: React.FC = () => {
     }
 
     const walletAddress = publicKey.toBase58();
-    const currentWorkflow = nodesToWorkflow(getScenarioName(), getFlowNodes());
+    const currentWorkflow = nodesToWorkflow(getScenarioName(), getFlowNodes(), getFlowEdges());
 
     if (currentWorkflow) {
+      wf.version = currentWorkflow.version;
       wf.trigger = currentWorkflow.trigger;
       wf.steps = currentWorkflow.steps;
+      wf.nodes = currentWorkflow.nodes;
+      wf.edges = currentWorkflow.edges;
       wf.name = getScenarioName();
     }
     wf.schedule = getExecutionFrequency();
@@ -378,210 +387,237 @@ const BottomToolbar: React.FC = () => {
       executionContext.trigger = { ...triggerVariables };
       executionContext.workflow = getScenarioName();
     };
-    let lastExecutedTx: { index: number; signature: string } | null = null;
+    let lastExecutedTx: { index: number; nodeId: string; signature: string } | null = null;
 
-    try {
-      setLastTxData(null);
-      const stepDescriptors = nodes.map((n) => ({ type: n.module.type, params: n.params }));
-      // El índice es dinámico: Repeaters/Iterators retroceden y los If pueden
-      // detener o saltar al final del bloque actual.
-      const cursor = new FlowCursor(nodes.length);
-      while (!cursor.done) {
-        const i = cursor.index;
-        const previousStepOutput = executionContext.steps[i];
-        executionContext.loop = cursor.loop ? { ...cursor.loop } : null;
-        if (cursor.hasItem) {
-          executionContext.item = cursor.item;
-        } else {
-          delete executionContext.item;
+    const executeStepOnContext = async (
+      node: FlowNode,
+      i: number,
+      execCtx: typeof executionContext,
+      stepDescriptors: Array<{ type: string; params: Record<string, any> }>,
+      cursor: FlowCursor | null,
+      options?: { stopBranchOnConditionFail?: boolean; incomingEdgeSource?: string | null },
+    ): Promise<{ stopBranch?: boolean }> => {
+      const previousStepOutput = execCtx.steps[i];
+      activeNodeId = node.id;
+      setRunningNodeId(node.id);
+      setAnimatingLineIndex(-1);
+      setAnimatingEdgeId(null);
+
+      if (node.module.kind === "trigger") {
+        toast.info(`Validando el trigger: ${node.module.name}…`);
+        const evaluation = await triggerEngine.evaluateTrigger(node);
+
+        if (!evaluation.triggered) {
+          setErrorNodeId(node.id);
+          setRunningNodeId(null);
+          setAnimatingLineIndex(-1);
+          setAnimatingEdgeId(null);
+          throw new Error(`No se cumplió la condición: ${node.module.name}`);
         }
-        const node = nodes[i] as FlowNode;
-        activeNodeId = node.id;
-        setRunningNodeId(node.id);
-        setAnimatingLineIndex(-1);
 
-        const params = node.params || {};
+        triggerVariables = evaluation.data;
+        Object.assign(execCtx, triggerVariables);
+        execCtx.trigger = { ...triggerVariables };
+        execCtx.workflow = getScenarioName();
+        execCtx.steps[i] = {
+          type: node.module.type,
+          kind: "trigger",
+          ok: true,
+          data: { ...evaluation.data },
+        };
+        execCtx.last = execCtx.steps[i];
+        toast.success("¡Condición del trigger cumplida!");
+        return {};
+      }
 
-        if (node.module.kind === "trigger") {
-          toast.info(`Validando el trigger: ${node.module.name}…`);
-          const evaluation = await triggerEngine.evaluateTrigger(node);
+      toast.info(`Ejecutando paso ${i}: ${node.module.name}…`);
+      await new Promise((r) => setTimeout(r, 850));
 
-          if (!evaluation.triggered) {
-            setErrorNodeId(node.id);
-            setRunningNodeId(null);
-            setAnimatingLineIndex(-1);
-            toast.error(`No se cumplió la condición: ${node.module.name}`);
-            return;
+      let desc = "Action executed successfully.";
+      let stepSignature: string | null = null;
+      let stopBranch = false;
+
+      try {
+        if (node.module.type === "router") {
+          const stepOut = execCtx.steps[i] as Record<string, any> | null;
+          const routes = Array.isArray(stepOut?.takenRoutes) ? stepOut.takenRoutes : [];
+          desc = stepOut?.usedDefault
+            ? "Router: tomando ruta Default."
+            : `Router: ruta(s) activa(s) → ${routes.join(", ") || "ninguna"}.`;
+        } else if (node.module.type === "if_else") {
+          const stepOut = execCtx.steps[i] as Record<string, any> | null;
+          desc = `If / Else → rama ${stepOut?.branch === "true" ? "True" : "False"} (${stepOut?.reason || ""}).`;
+        } else if (node.module.type === "merge") {
+          const stepOut = execCtx.steps[i] as Record<string, any> | null;
+          desc = `Merge: ${stepOut?.count ?? 1} ruta(s) unida(s) (${stepOut?.strategy || "first"}).`;
+        } else if (node.module.type === "repeater") {
+          if (!cursor) {
+            throw new Error("El Repeater requiere un bloque lineal válido.");
+          }
+          const setup = cursor.enterRepeat(node.params);
+          if (!setup) {
+            throw new Error("El Repeater necesita al menos un paso después para repetir.");
+          }
+          const loop = { index: 0, count: setup.count };
+          execCtx.steps[i] = {
+            type: "repeater", ok: true, stepIndex: i,
+            count: setup.count, blockSteps: setup.blockLength,
+            start: setup.start, end: setup.end, loop,
+          };
+          execCtx.last = execCtx.steps[i];
+          desc = `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).${setup.warnings.length ? ` ${setup.warnings.join(" ")}` : ""}`;
+          toast.info(desc);
+        } else if (node.module.type === "iterator") {
+          if (!cursor) {
+            throw new Error("El Iterator requiere un bloque lineal válido.");
+          }
+          const resolvedSource = resolveTemplates(node.params.source ?? "", execCtx);
+          const entry = cursor.enterIterator(stepDescriptors, resolvedSource, node.params);
+          const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
+
+          if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
+            const aggIdx = entry.block.aggregatorIndex;
+            const aggConfig = normalizeAggregatorParams(stepDescriptors[aggIdx]?.params || {});
+            execCtx[aggConfig.outputKey] = [];
+            execCtx.steps[aggIdx] = {
+              type: "array_aggregator",
+              ok: true,
+              stepIndex: aggIdx,
+              outputKey: aggConfig.outputKey,
+              items: [],
+              count: 0,
+              skipped: entry.status === "skipped_empty" || entry.status === "skipped_invalid",
+              reason: entry.reason,
+            };
           }
 
-          triggerVariables = evaluation.data;
-          syncExecutionContext();
-          executionContext.steps[i] = {
-            type: node.module.type,
-            kind: "trigger",
+          if (entry.status === "empty_block") {
+            throw new Error("El Iterator necesita al menos un paso después para iterar.");
+          }
+          if (entry.status === "error_invalid") {
+            const msg = entry.reason === "empty_or_missing"
+              ? "El input del Iterator está vacío o no existe."
+              : "El input del Iterator no es un array válido.";
+            throw new Error(msg);
+          }
+
+          if (entry.status === "skipped_empty" || entry.status === "skipped_invalid") {
+            const stepOutput = {
+              type: "iterator",
+              ok: true,
+              stepIndex: i,
+              valid: entry.valid,
+              count: 0,
+              originalCount: entry.originalCount,
+              truncated: false,
+              skipped: true,
+              reason: entry.reason,
+              start: entry.block?.start ?? null,
+              end: entry.block?.end ?? null,
+              scopeMode: entry.block?.scopeMode ?? null,
+              warnings: allWarnings,
+            };
+            execCtx.steps[i] = stepOutput;
+            execCtx.last = stepOutput;
+            desc = entry.status === "skipped_empty"
+              ? "Array vacío: se omite el bloque del Iterator."
+              : "La entrada no es un array: se omite el bloque del Iterator.";
+            toast.info(desc);
+          } else {
+            const loop = { index: 0, count: entry.count };
+            const stepOutput = {
+              type: "iterator",
+              ok: true,
+              stepIndex: i,
+              valid: true,
+              count: entry.count,
+              originalCount: entry.originalCount,
+              truncated: entry.truncated,
+              start: entry.block!.start,
+              end: entry.block!.end,
+              blockSteps: entry.block!.blockLength,
+              scopeMode: entry.block!.scopeMode,
+              aggregatorIndex: entry.block!.aggregatorIndex,
+              loop,
+              warnings: allWarnings,
+            };
+            execCtx.steps[i] = stepOutput;
+            execCtx.last = stepOutput;
+            desc = `Iterando ${entry.count} elemento(s) en ${entry.block!.blockLength} paso(s).${allWarnings.length ? ` ${allWarnings.join(" ")}` : ""}`;
+            toast.info(desc);
+          }
+        } else if (node.module.type === "array_aggregator") {
+          const aggConfig = normalizeAggregatorParams(node.params);
+          const rawValue = node.params.value !== undefined && node.params.value !== ""
+            ? node.params.value
+            : "{{last}}";
+          const resolvedValue = resolveTemplates(rawValue, execCtx);
+          const items = cursor
+            ? cursor.recordAggregate(i, resolvedValue, { skipEmpty: aggConfig.skipEmpty })
+            : (aggConfig.skipEmpty && (resolvedValue === undefined || resolvedValue === null || resolvedValue === "")
+              ? []
+              : [resolvedValue]);
+          execCtx[aggConfig.outputKey] = items;
+          const stepOutput = {
+            type: "array_aggregator",
             ok: true,
-            data: { ...evaluation.data },
+            stepIndex: i,
+            outputKey: aggConfig.outputKey,
+            items,
+            count: items.length,
+            lastItem: items.length > 0 ? items[items.length - 1] : null,
+            loop: execCtx.loop ? { ...execCtx.loop } : null,
+            warnings: aggConfig.warnings,
           };
-          executionContext.last = executionContext.steps[i];
-          toast.success("¡Condición del trigger cumplida!");
-
-        } else {
-          toast.info(`Ejecutando paso ${i}: ${node.module.name}…`);
-          await new Promise((r) => setTimeout(r, 1000));
-
-          let desc = "Action executed successfully.";
-          let stepSignature: string | null = null;
-
-          try {
-            if (node.module.type === "repeater") {
-              const setup = cursor.enterRepeat(node.params);
-              if (!setup) {
-                throw new Error("El Repeater necesita al menos un paso después para repetir.");
+          execCtx.steps[i] = stepOutput;
+          execCtx.last = stepOutput;
+          desc = `Acumulados ${items.length} elemento(s) en {{${aggConfig.outputKey}}}.${aggConfig.warnings.length ? ` ${aggConfig.warnings.join(" ")}` : ""}`;
+        } else if (node.module.type === "condition") {
+          const raw = {
+            left: node.params.left,
+            right: node.params.right,
+            operator: node.params.operator,
+            onFail: node.params.onFail,
+          };
+          const resolved = resolveTemplates(
+            { left: raw.left, right: raw.right },
+            execCtx,
+          );
+          const evaluation = evaluateCondition({
+            ...raw,
+            left: resolved.left,
+            right: resolved.right,
+          });
+          const output = {
+            type: "condition", ok: true, stepIndex: i,
+            conditionMet: evaluation.conditionMet,
+            operator: evaluation.operator,
+            onFail: evaluation.onFail,
+            left: evaluation.left,
+            right: evaluation.right,
+            reason: evaluation.reason,
+            loop: execCtx.loop ? { ...execCtx.loop } : null,
+          };
+          execCtx.steps[i] = output;
+          execCtx.last = output;
+          desc = `Condición ${evaluation.conditionMet ? "cumplida" : "no cumplida"}: ${evaluation.reason}`;
+          if (!evaluation.conditionMet) {
+            if (cursor) {
+              cursor.onConditionFail(evaluation.onFail);
+              if (cursor.stop) {
+                throw new Error(`Condición no cumplida (${evaluation.reason}). No hay más pasos que ejecutar.`);
               }
-              const loop = { index: 0, count: setup.count };
-              executionContext.steps[i] = {
-                type: "repeater", ok: true, stepIndex: i,
-                count: setup.count, blockSteps: setup.blockLength,
-                start: setup.start, end: setup.end, loop,
-              };
-              executionContext.last = executionContext.steps[i];
-              desc = `Bloque de ${setup.blockLength} paso(s) × ${setup.count} iteración(es).${setup.warnings.length ? ` ${setup.warnings.join(" ")}` : ""}`;
-              toast.info(desc);
-            } else if (node.module.type === "iterator") {
-              const resolvedSource = resolveTemplates(node.params.source ?? "", executionContext);
-              const entry = cursor.enterIterator(stepDescriptors, resolvedSource, node.params);
-              const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
-
-              if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
-                const aggIdx = entry.block.aggregatorIndex;
-                const aggConfig = normalizeAggregatorParams(stepDescriptors[aggIdx]?.params || {});
-                executionContext[aggConfig.outputKey] = [];
-                executionContext.steps[aggIdx] = {
-                  type: "array_aggregator",
-                  ok: true,
-                  stepIndex: aggIdx,
-                  outputKey: aggConfig.outputKey,
-                  items: [],
-                  count: 0,
-                  skipped: entry.status === "skipped_empty" || entry.status === "skipped_invalid",
-                  reason: entry.reason,
-                };
-              }
-
-              if (entry.status === "empty_block") {
-                throw new Error("El Iterator necesita al menos un paso después para iterar.");
-              }
-              if (entry.status === "error_invalid") {
-                const msg = entry.reason === "empty_or_missing"
-                  ? "El input del Iterator está vacío o no existe."
-                  : "El input del Iterator no es un array válido.";
-                throw new Error(msg);
-              }
-
-              if (entry.status === "skipped_empty" || entry.status === "skipped_invalid") {
-                const stepOutput = {
-                  type: "iterator",
-                  ok: true,
-                  stepIndex: i,
-                  valid: entry.valid,
-                  count: 0,
-                  originalCount: entry.originalCount,
-                  truncated: false,
-                  skipped: true,
-                  reason: entry.reason,
-                  start: entry.block?.start ?? null,
-                  end: entry.block?.end ?? null,
-                  scopeMode: entry.block?.scopeMode ?? null,
-                  warnings: allWarnings,
-                };
-                executionContext.steps[i] = stepOutput;
-                executionContext.last = stepOutput;
-                desc = entry.status === "skipped_empty"
-                  ? "Array vacío: se omite el bloque del Iterator."
-                  : "La entrada no es un array: se omite el bloque del Iterator.";
-                toast.info(desc);
+              desc = `Condición no cumplida: se omiten los pasos restantes del bloque (${evaluation.reason}).`;
+            } else if (evaluation.onFail === "stop") {
+              if (options?.stopBranchOnConditionFail) {
+                stopBranch = true;
+                desc = `Condición no cumplida (${evaluation.reason}): se detiene esta rama.`;
               } else {
-                const loop = { index: 0, count: entry.count };
-                const stepOutput = {
-                  type: "iterator",
-                  ok: true,
-                  stepIndex: i,
-                  valid: true,
-                  count: entry.count,
-                  originalCount: entry.originalCount,
-                  truncated: entry.truncated,
-                  start: entry.block!.start,
-                  end: entry.block!.end,
-                  blockSteps: entry.block!.blockLength,
-                  scopeMode: entry.block!.scopeMode,
-                  aggregatorIndex: entry.block!.aggregatorIndex,
-                  loop,
-                  warnings: allWarnings,
-                };
-                executionContext.steps[i] = stepOutput;
-                executionContext.last = stepOutput;
-                desc = `Iterando ${entry.count} elemento(s) en ${entry.block!.blockLength} paso(s).${allWarnings.length ? ` ${allWarnings.join(" ")}` : ""}`;
-                toast.info(desc);
+                throw new Error(`Condición no cumplida (${evaluation.reason}). No hay más pasos que ejecutar.`);
               }
-            } else if (node.module.type === "array_aggregator") {
-              const aggConfig = normalizeAggregatorParams(node.params);
-              const rawValue = node.params.value !== undefined && node.params.value !== ""
-                ? node.params.value
-                : "{{last}}";
-              const resolvedValue = resolveTemplates(rawValue, executionContext);
-              const items = cursor.recordAggregate(i, resolvedValue, { skipEmpty: aggConfig.skipEmpty });
-              executionContext[aggConfig.outputKey] = items;
-              const stepOutput = {
-                type: "array_aggregator",
-                ok: true,
-                stepIndex: i,
-                outputKey: aggConfig.outputKey,
-                items,
-                count: items.length,
-                lastItem: items.length > 0 ? items[items.length - 1] : null,
-                loop: executionContext.loop ? { ...executionContext.loop } : null,
-                warnings: aggConfig.warnings,
-              };
-              executionContext.steps[i] = stepOutput;
-              executionContext.last = stepOutput;
-              desc = `Acumulados ${items.length} elemento(s) en {{${aggConfig.outputKey}}}.${aggConfig.warnings.length ? ` ${aggConfig.warnings.join(" ")}` : ""}`;
-            } else if (node.module.type === "condition") {
-              const raw = {
-                left: node.params.left,
-                right: node.params.right,
-                operator: node.params.operator,
-                onFail: node.params.onFail,
-              };
-              const resolved = resolveTemplates(
-                { left: raw.left, right: raw.right },
-                executionContext,
-              );
-              const evaluation = evaluateCondition({
-                ...raw,
-                left: resolved.left,
-                right: resolved.right,
-              });
-              const output = {
-                type: "condition", ok: true, stepIndex: i,
-                conditionMet: evaluation.conditionMet,
-                operator: evaluation.operator,
-                onFail: evaluation.onFail,
-                left: evaluation.left,
-                right: evaluation.right,
-                reason: evaluation.reason,
-                loop: executionContext.loop ? { ...executionContext.loop } : null,
-              };
-              executionContext.steps[i] = output;
-              executionContext.last = output;
-              desc = `Condición ${evaluation.conditionMet ? "cumplida" : "no cumplida"}: ${evaluation.reason}`;
-              if (!evaluation.conditionMet) {
-                cursor.onConditionFail(evaluation.onFail);
-                if (cursor.stop) {
-                  throw new Error(`Condición no cumplida (${evaluation.reason}). No hay más pasos que ejecutar.`);
-                }
-                desc = `Condición no cumplida: se omiten los pasos restantes del bloque (${evaluation.reason}).`;
-              }
-            } else if (node.module.type === "send_transaction") {
+            }
+          }
+        } else if (node.module.type === "send_transaction") {
               // Extract parameters with defaults
               const toParam = node.params?.to ?? "";
               const amountParam = node.params?.amount;
@@ -662,7 +698,7 @@ const BottomToolbar: React.FC = () => {
 
               desc = `Se envió ${targetAmount} ${targetAsset} a ${targetTo.slice(0, 6)}... correctamente`;
               stepSignature = signature;
-              lastExecutedTx = { index: i, signature };
+              lastExecutedTx = { index: i, nodeId: node.id, signature };
               simulatedTxSnapshot = { signature, actionType: "send_transaction" };
               setLastTxData(simulatedTxSnapshot);
             } else if (node.module.type === "http_request") {
@@ -675,7 +711,7 @@ const BottomToolbar: React.FC = () => {
                     ? (node.params.headers as Record<string, string>)
                     : undefined,
                 },
-                executionContext,
+                execCtx,
               );
 
               if (!resolvedParams.url) {
@@ -714,9 +750,9 @@ const BottomToolbar: React.FC = () => {
               }
 
               const httpOutput = envelope as HttpStepOutput;
-              executionContext.http = httpOutput;
-              executionContext.steps[i] = { type: "http_request", ...httpOutput };
-              executionContext.last = executionContext.steps[i];
+              execCtx.http = httpOutput;
+              execCtx.steps[i] = { type: "http_request", ...httpOutput };
+              execCtx.last = execCtx.steps[i];
 
               if (!httpOutput.ok) {
                 throw new Error(httpOutput.error || `HTTP ${httpOutput.status} al llamar ${httpOutput.url}`);
@@ -724,32 +760,36 @@ const BottomToolbar: React.FC = () => {
 
               desc = summarizeHttpOutputForLog(httpOutput);
             } else if (node.module.type === "ai_decision") {
-              const prompt = resolveTemplates(String(node.params.prompt || ""), executionContext);
+              const prompt = resolveTemplates(String(node.params.prompt || ""), execCtx);
               const output = {
                 type: "ai_decision",
                 ok: true,
                 prompt,
                 note: "Pendiente: conectar con el gateway de IA.",
               };
-              executionContext.steps[i] = output;
-              executionContext.last = output;
+              execCtx.steps[i] = output;
+              execCtx.last = output;
               desc = `Prompt resuelto: ${String(prompt).slice(0, 160)}`;
             } else if (node.module.type === "send_alert") {
               const txContext: Record<string, unknown> = {};
-              if (lastExecutedTx && i === lastExecutedTx.index + 1) {
+              if (
+                lastExecutedTx &&
+                (i === lastExecutedTx.index + 1 ||
+                  (options?.incomingEdgeSource && options.incomingEdgeSource === lastExecutedTx.nodeId))
+              ) {
                 const txUrl = solexplorerUrl(lastExecutedTx.signature, getCluster());
                 txContext.txUrl = txUrl;
                 txContext.explorerUrl = txUrl;
                 txContext.txSignature = lastExecutedTx.signature;
               }
               const alertVariables = {
-                ...executionContext,
+                ...execCtx,
                 ...triggerVariables,
                 ...txContext,
                 trigger: { ...triggerVariables },
-                http: executionContext.http,
-                steps: executionContext.steps,
-                last: executionContext.last,
+                http: execCtx.http,
+                steps: execCtx.steps,
+                last: execCtx.last,
                 workflow: getScenarioName(),
               };
               const alertResult = await sendAlert({
@@ -913,49 +953,125 @@ const BottomToolbar: React.FC = () => {
               }
             }
               // desc = `Swapped ${node.params.amount || 1} ${node.params.from || 'SOL'} for ${node.params.to || 'USDC'} via Jupiter`;
-            if (executionContext.steps[i] === previousStepOutput) {
-              executionContext.steps[i] = {
-                type: node.module.type, ok: true, description: desc,
-                loop: executionContext.loop ? { ...executionContext.loop } : null,
-              };
-              executionContext.last = executionContext.steps[i];
-            }
-            if (stepSignature) {
-              notifyTxSuccess(`Paso ${i} completado: ${node.module.name}`, stepSignature, {
-                description: desc,
-              });
-            } else {
-              toast.success(`Paso ${i} completado: ${node.module.name}`, { description: desc });
-            }
-          } catch (err: any) {
-            if (err.message === "Cancelado por el usuario") {
-              throw err;
-            }
-            setErrorNodeId(node.id);
-            console.error("Step execution error:", err);
-            const raw = err?.message || String(err);
-            if (raw.includes("insufficient lamports")) {
-              const m = raw.match(/insufficient lamports (\d+), need (\d+)/);
-              const have = m ? (Number(m[1]) / 1e9).toFixed(6) : "?";
-              const need = m ? (Number(m[2]) / 1e9).toFixed(6) : "?";
-              throw new Error(
-                `El paso ${i} falló: saldo SOL insuficiente para pagar rent/fees (tienes ${have} SOL, se requieren ~${need} SOL). Fondea con SOL la wallet que firma/paga esta transacción.`
-              );
-            }
-            throw new Error(`El paso ${i} falló: ${raw}`);
-          }
+        if (execCtx.steps[i] === previousStepOutput) {
+          execCtx.steps[i] = {
+            type: node.module.type, ok: true, description: desc,
+            loop: execCtx.loop ? { ...execCtx.loop } : null,
+          };
+          execCtx.last = execCtx.steps[i];
         }
+        if (stepSignature) {
+          notifyTxSuccess(`Paso ${i} completado: ${node.module.name}`, stepSignature, {
+            description: desc,
+          });
+        } else {
+          toast.success(`Paso ${i} completado: ${node.module.name}`, { description: desc });
+        }
+        return { stopBranch };
+      } catch (err: any) {
+        if (err.message === "Cancelado por el usuario") {
+          throw err;
+        }
+        setErrorNodeId(node.id);
+        console.error("Step execution error:", err);
+        const raw = err?.message || String(err);
+        if (raw.includes("insufficient lamports")) {
+          const m = raw.match(/insufficient lamports (\d+), need (\d+)/);
+          const have = m ? (Number(m[1]) / 1e9).toFixed(6) : "?";
+          const need = m ? (Number(m[2]) / 1e9).toFixed(6) : "?";
+          throw new Error(
+            `El paso ${i} falló: saldo SOL insuficiente para pagar rent/fees (tienes ${have} SOL, se requieren ~${need} SOL). Fondea con SOL la wallet que firma/paga esta transacción.`
+          );
+        }
+        throw new Error(`El paso ${i} falló: ${raw}`);
+      }
+    };
 
+    const runLinearFlow = async (
+      linearNodes: FlowNode[],
+      execCtx: typeof executionContext,
+      indexLookup?: Map<string, number>,
+    ) => {
+      const descriptors = linearNodes.map((n) => ({ type: n.module.type, params: n.params }));
+      const cursor = new FlowCursor(linearNodes.length);
+      while (!cursor.done) {
+        const localIdx = cursor.index;
+        execCtx.loop = cursor.loop ? { ...cursor.loop } : null;
+        if (cursor.hasItem) {
+          execCtx.item = cursor.item;
+        } else {
+          delete execCtx.item;
+        }
+        const node = linearNodes[localIdx];
+        const globalIdx = indexLookup?.get(node.id) ?? localIdx;
+        await executeStepOnContext(node, globalIdx, execCtx, descriptors, cursor);
         cursor.advance();
-        if (!cursor.done) {
+        if (!cursor.done && !indexLookup) {
           setRunningNodeId(null);
-          setAnimatingLineIndex(i);
+          setAnimatingLineIndex(localIdx);
           await new Promise((r) => setTimeout(r, 1200));
+        }
+      }
+    };
+
+    try {
+      setLastTxData(null);
+      const edges = getFlowEdges();
+      const graphNodes = nodes.map((n) => ({
+        id: n.id,
+        kind: n.module.kind,
+        type: n.module.type,
+        params: n.params,
+      }));
+      const branched = isBranchedGraph(graphNodes, edges);
+
+      if (!branched) {
+        const orderedNodes = orderLinearGraphNodes(nodes, edges);
+        await runLinearFlow(orderedNodes, executionContext);
+      } else {
+        const nodeById = new Map(nodes.map((n) => [n.id, n]));
+        const graphRes = await executeWorkflowGraph(graphNodes, edges, executionContext, {
+          resolveTemplates,
+          evaluateCondition,
+          runNode: async ({ node, nodeIndex, context, incomingEdge }) => {
+            const flowNode = nodeById.get(node.id);
+            if (!flowNode) return {};
+            const res = await executeStepOnContext(
+              flowNode,
+              nodeIndex,
+              context as typeof executionContext,
+              graphNodes,
+              null,
+              {
+                stopBranchOnConditionFail: true,
+                incomingEdgeSource: incomingEdge?.source ?? null,
+              },
+            );
+            return { stopBranch: res.stopBranch };
+          },
+          runLinearSegment: async ({ segmentNodes, nodeIndices, context }) => {
+            const flowSegment = segmentNodes
+              .map((sn) => nodeById.get(sn.id))
+              .filter((n): n is FlowNode => Boolean(n));
+            const ctx = context as typeof executionContext;
+            await runLinearFlow(flowSegment, ctx, nodeIndices);
+            return { context: ctx };
+          },
+          onBeforeEdge: async (edge) => {
+            setRunningNodeId(null);
+            setAnimatingEdgeId(edge.id);
+            await new Promise((r) => setTimeout(r, 900));
+            setAnimatingEdgeId(null);
+          },
+        });
+        if (!graphRes.ok) {
+          throw new Error(graphRes.error || "La simulación del grafo falló");
         }
       }
 
       setRunningNodeId(null);
       setAnimatingLineIndex(-1);
+      setAnimatingEdgeId(null);
       if (simulatedTxSnapshot?.signature) {
         notifyTxSuccess("Simulación completada correctamente", simulatedTxSnapshot.signature, {
           description: "La simulación del canvas firma desde tu wallet y no mueve fondos de la bóveda.",
@@ -973,6 +1089,7 @@ const BottomToolbar: React.FC = () => {
       }
       setRunningNodeId(null);
       setAnimatingLineIndex(-1);
+      setAnimatingEdgeId(null);
     } finally {
       setIsRunning(false);
     }
@@ -1009,7 +1126,7 @@ const BottomToolbar: React.FC = () => {
     // Rebuild from the canvas so the IPFS JSON always matches what the user
     // sees, including the latest node parameters and positions.
     const flowNodes = getFlowNodes();
-    const currentWorkflow = nodesToWorkflow(getScenarioName(), flowNodes);
+    const currentWorkflow = nodesToWorkflow(getScenarioName(), flowNodes, getFlowEdges());
     const wf = currentWorkflow || getWorkflow();
     if (!wf) {
       if (flowNodes.length === 0) {
