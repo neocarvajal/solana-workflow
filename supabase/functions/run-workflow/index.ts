@@ -272,8 +272,12 @@ Deno.serve(async (req) => {
         stepIndex: number,
         step: Step,
         cursor: FlowCursor | null,
-        opts?: { stopBranchOnConditionFail?: boolean },
+        opts?: {
+          stopBranchOnConditionFail?: boolean;
+          stepDescriptors?: Array<{ type: string; params: Record<string, any> }>;
+        },
       ) => {
+        const stepDescriptors = opts?.stepDescriptors || workflowSteps;
         executionContext.loop = cursor?.loop ? { ...cursor.loop } : null;
         if (cursor?.hasItem) {
           executionContext.item = cursor.item;
@@ -345,12 +349,12 @@ Deno.serve(async (req) => {
           } else if (step.type === "iterator") {
             if (!cursor) throw new Error("El Iterator requiere ejecución lineal.");
             const resolvedSource = resolveTemplates(step.params?.source ?? "", executionContext);
-            const entry = cursor.enterIterator(workflowSteps, resolvedSource, step.params);
+            const entry = cursor.enterIterator(stepDescriptors, resolvedSource, step.params);
             const allWarnings = [...entry.warnings, ...(entry.block?.warnings || [])];
 
             if (entry.block?.aggregatorIndex !== null && entry.block?.aggregatorIndex !== undefined) {
               const aggIdx = entry.block.aggregatorIndex;
-              const aggConfig = normalizeAggregatorParams(workflowSteps[aggIdx]?.params || {});
+              const aggConfig = normalizeAggregatorParams(stepDescriptors[aggIdx]?.params || {});
               executionContext[aggConfig.outputKey] = [];
               executionContext.steps[aggIdx] = {
                 type: "array_aggregator",
@@ -1094,7 +1098,9 @@ Deno.serve(async (req) => {
           const localIdx = cursor.index;
           const node = nodes[localIdx];
           const globalIdx = indexById?.get(node.id) ?? localIdx;
-          await executeStep(globalIdx, { type: node.type, params: node.params || {} }, cursor);
+          await executeStep(globalIdx, { type: node.type, params: node.params || {} }, cursor, {
+            stepDescriptors: descriptors,
+          });
           cursor.advance();
         }
       };
@@ -1112,7 +1118,7 @@ Deno.serve(async (req) => {
             for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
             Object.assign(executionContext, context);
             if (node.kind === "trigger") return {};
-            await executeStep(nodeIndex - 1, { type: node.type, params: node.params || {} }, null, { stopBranchOnConditionFail: true });
+            await executeStep(nodeIndex, { type: node.type, params: node.params || {} }, null, { stopBranchOnConditionFail: true });
             const stopBranch = Boolean((executionContext as any).__stopBranch);
             delete (executionContext as any).__stopBranch;
             // Sync back
@@ -1121,7 +1127,7 @@ Deno.serve(async (req) => {
             return {
               stopBranch,
               abortWorkflow: stopProcessing,
-              error: stopProcessing ? `El paso ${failedStepIndex ?? nodeIndex - 1} falló.` : undefined,
+              error: stopProcessing ? `El paso ${failedStepIndex ?? nodeIndex} falló.` : undefined,
             };
           },
           runLinearSegment: async ({ segmentNodes, nodeIndices, context }) => {
@@ -1129,7 +1135,7 @@ Deno.serve(async (req) => {
             Object.assign(executionContext, context);
             const flowSegment = segmentNodes.filter((n) => n.kind !== "trigger");
             const adjusted = new Map<string, number>();
-            nodeIndices.forEach((idx, id) => adjusted.set(id, idx - 1));
+            nodeIndices.forEach((idx, id) => adjusted.set(id, idx));
             await runLinear(flowSegment, adjusted);
             for (const k of Object.keys(context as any)) delete (context as any)[k];
             Object.assign(context as any, executionContext);
