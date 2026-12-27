@@ -20,6 +20,8 @@ export interface AppNotification {
   scheduledFor?: string;
   /** Server notifications come from cron runs; the rest are browser-local. */
   source?: "local" | "server";
+  /** Local reminder that saved changes still need an on-chain update. */
+  kind?: "pending-publish";
 }
 
 type ServerNotificationRow = {
@@ -72,6 +74,7 @@ function safeParse(raw: string | null): AppNotification[] {
         explorerUrl: typeof item.explorerUrl === "string" ? item.explorerUrl : undefined,
         scheduledFor: typeof item.scheduledFor === "string" ? item.scheduledFor : undefined,
         source: item.source === "server" ? ("server" as const) : ("local" as const),
+        kind: item.kind === "pending-publish" ? ("pending-publish" as const) : undefined,
       }))
       .slice(0, MAX_NOTIFICATIONS);
   } catch {
@@ -220,6 +223,7 @@ export function addNotification(input: {
   channel?: string;
   status?: NotificationStatus;
   createdAt?: number;
+  kind?: AppNotification["kind"];
 }): AppNotification {
   ensureLoaded();
 
@@ -232,11 +236,39 @@ export function addNotification(input: {
     read: false,
     createdAt: input.createdAt || Date.now(),
     source: "local",
+    kind: input.kind,
   };
 
   notifications = [item, ...notifications].slice(0, MAX_NOTIFICATIONS);
   emit();
   return item;
+}
+
+/**
+ * Keeps a single bell notification reminding the user that locally saved
+ * changes are not live until the workflow is published/updated on-chain.
+ */
+export function addPendingPublishNotice(workflowName?: string): AppNotification {
+  ensureLoaded();
+  notifications = notifications.filter((item) => item.kind !== "pending-publish");
+  const name = workflowName?.trim();
+  return addNotification({
+    title: "Cambios guardados · pendientes de publicar",
+    message: name
+      ? `Guardaste cambios en "${name}" en el editor. Actualiza el workflow on-chain para que el cron los aplique.`
+      : "Guardaste cambios en el editor. Actualiza el workflow on-chain para que el cron los aplique.",
+    status: "info",
+    kind: "pending-publish",
+  });
+}
+
+/** Clears the reminder once the on-chain publish/update succeeds. */
+export function clearPendingPublishNotice() {
+  ensureLoaded();
+  const remaining = notifications.filter((item) => item.kind !== "pending-publish");
+  if (remaining.length === notifications.length) return;
+  notifications = remaining;
+  emit();
 }
 
 export function markNotificationRead(id: string) {

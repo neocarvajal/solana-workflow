@@ -12,6 +12,7 @@ import {
   supportedAssetLabel,
 } from '@/lib/vaultTokens';
 import { notifyTxSuccess } from '@/lib/tx-toast';
+import { addPendingPublishNotice, clearPendingPublishNotice } from '@/lib/notificationStore';
 import { useVaultReady } from '@/lib/useVaultReady';
 import MainnetPublishWarning from './MainnetPublishWarning';
 import ExecutionSettingsModal from './ExecutionSettingsModal';
@@ -334,7 +335,10 @@ const BottomToolbar: React.FC = () => {
       },
       {
         loading: editingId ? "Syncing updates with IPFS network..." : "Uploading workflow to IPFS...",
-        success: () => editingId ? "Workflow updated successfully" : "Workflow saved to cloud",
+        success: () => {
+          addPendingPublishNotice(wf.name);
+          return "Cambios guardados · actualiza el workflow on-chain para aplicarlos";
+        },
         error: (e) => {
           console.error("Cloud operational sync failed:", e);
 
@@ -1259,6 +1263,7 @@ const BottomToolbar: React.FC = () => {
     const version = (prev.version ?? 0) + 1;
     const { signature } = await publishWorkflowMemo({ sendTransaction, publicKey }, { name: workflowName, cid, version });
     setOnchainMeta({ cid, signature, version });
+    clearPendingPublishNotice();
 
     // 4. Persistencia: pin-to-ipfs ya crea/actualiza la fila por (owner_wallet, workflow_id).
     // Usamos su id para evitar duplicados y aplicamos la firma real de la publicación.

@@ -48,6 +48,7 @@ import {
 } from "@/lib/vault";
 import { PublicKey } from "@solana/web3.js";
 import { notifyTxSuccess } from "@/lib/tx-toast";
+import { addPendingPublishNotice } from "@/lib/notificationStore";
 import { solscanUrl } from "@/lib/solana";
 import AlertMessageEditor, { ALERT_MESSAGE_VARIABLES, type AlertVariable } from "./AlertMessageEditor";
 import {
@@ -55,6 +56,7 @@ import {
   getExecutionMode,
   getFlowEdges,
   getFlowNodes,
+  getScenarioName,
   setFlowEdges,
   subscribeExecutionFrequency,
   subscribeExecutionMode,
@@ -942,7 +944,10 @@ const NodeSettingsModal: React.FC<{
     // Keep the dialog open just long enough to acknowledge the save, then let
     // the canvas close it and pulse the edited node.
     setSavePhase("saved");
-    toast.success(`Cambios guardados en ${node.module.name}.`);
+    toast.warning(`Cambios guardados en ${node.module.name}`, {
+      description: "Actualiza el workflow on-chain para que el cron los aplique.",
+    });
+    addPendingPublishNotice(getScenarioName());
     saveCloseTimer.current = setTimeout(() => {
       saveCloseTimer.current = null;
       onSave({ ...node, params: finalParams });
