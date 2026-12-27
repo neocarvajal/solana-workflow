@@ -50,7 +50,7 @@ export async function fetchAutomationRows(
   const { data, error } = await supabase
     .from("workflows")
     .select(
-      "id,workflow_id,cid,name,enabled,automation_status,schedule,execution_mode,onchain_signature,created_at,updated_at,json",
+      "id,workflow_id,cid,name,enabled,automation_status,schedule,execution_mode,onchain_signature,next_run_at,created_at,updated_at,json",
     )
     .eq("owner_wallet", ownerWallet)
     .order("updated_at", { ascending: false });

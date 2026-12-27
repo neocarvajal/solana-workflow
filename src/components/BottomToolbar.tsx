@@ -1173,6 +1173,10 @@ const BottomToolbar: React.FC = () => {
     const scheduleSeconds = scheduleToSeconds(schedule);
     const workflowId = getWorkflowId();
     const owner = publicKey.toBase58();
+    const automationStatus = schedule !== "manual" ? "active" : "inactive";
+    const fallbackNextRunAt = nextRunForSchedule(
+      schedule === "manual" ? "15m" : schedule,
+    ).toISOString();
 
     // An update only swaps the on-chain reference (new CID, signature and
     // version). The existing automation state must survive the new pin.
@@ -1205,14 +1209,22 @@ const BottomToolbar: React.FC = () => {
           };
         }
       }
+      // An active automation must always keep a due timestamp: a null value
+      // would leave the row invisible to claim_due_workflows even while the UI
+      // still shows the switch as active.
+      if (preservedExecution) {
+        const preservedActive =
+          preservedExecution.enabled &&
+          preservedExecution.automation_status === "active";
+        if (preservedActive && !preservedExecution.next_run_at) {
+          preservedExecution.next_run_at = fallbackNextRunAt;
+        }
+      }
     }
 
     const saveSignature = await signSavePayload(owner, workflowId);
     const workflowName = (wf.name && wf.name.trim() !== "") ? wf.name : "Untitled Workflow";
-    const automationStatus = schedule !== "manual" ? "active" : "inactive";
-    const nextRunAt = automationStatus === "active"
-      ? nextRunForSchedule(schedule).toISOString()
-      : null;
+    const nextRunAt = automationStatus === "active" ? fallbackNextRunAt : null;
     const publishableWorkflow = {
       ...wf,
       name: workflowName,

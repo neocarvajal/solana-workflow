@@ -165,11 +165,11 @@ Deno.serve(async (req) => {
     );
     const scheduleSeconds = parsed.data.schedule_seconds ?? scheduleToSeconds(schedule);
     const automationStatus = schedule !== "manual" ? "active" : "inactive";
+    // Active automations must always have a due timestamp; a null value would
+    // make them invisible to claim_due_workflows while still looking active.
     const nextRunAt = automationStatus !== "active"
       ? null
-      : parsed.data.next_run_at === null
-        ? null
-        : parsed.data.next_run_at ?? nextRunForSchedule(schedule).toISOString();
+      : parsed.data.next_run_at || nextRunForSchedule(schedule).toISOString();
     const pinnedJson = {
       ...json,
       schedule,
