@@ -18,7 +18,7 @@ import {
   getWorkflowId, subscribeWorkflowId,
 } from "@/lib/workflowStore";
 import { isFinancialExecutionMode } from "@/lib/schedule";
-import { isVaultConfigured } from "@/lib/vault";
+import { getVaultRequirement, type VaultRequirement } from "@/lib/vault";
 
 const NODE_RADIUS = 48;
 
@@ -59,7 +59,7 @@ const DraggableCanvas: React.FC = () => {
   const [animatingLineIndex, setAnimatingLineIndex] = useState<number>(-1);
   const [animatingEdgeId, setAnimatingEdgeId] = useState<string | null>(null);
   const [executionMode, setExecutionMode] = useState(getExecutionMode);
-  const [vaultConfigured, setVaultConfigured] = useState<boolean | null>(null);
+  const [vaultRequirements, setVaultRequirements] = useState<Record<string, VaultRequirement>>({});
 
   /* Canvas pan, wheel zoom & pinch zoom */
   const [offset, setOffset] = useState({ x: 0, y: 0 });
@@ -109,18 +109,48 @@ const DraggableCanvas: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, [connectingFrom]);
 
+  const vaultSignature = React.useMemo(
+    () =>
+      nodes
+        .filter((n) => n.module.type === "send_transaction" || n.module.type === "swap")
+        .map(
+          (n) =>
+            `${n.id}|${String(n.params.vaultNodeKey || "")}|${n.params.useGlobalVault ? "1" : "0"}`,
+        )
+        .join(","),
+    [nodes],
+  );
+
   useEffect(() => {
     let cancelled = false;
     const checkVault = async () => {
-      if (!publicKey) {
-        setVaultConfigured(null);
+      const workflowId = getWorkflowId();
+      if (!publicKey || !workflowId) {
+        setVaultRequirements({});
         return;
       }
-      try {
-        const configured = await isVaultConfigured(publicKey, getWorkflowId());
-        if (!cancelled) setVaultConfigured(configured);
-      } catch {
-        if (!cancelled) setVaultConfigured(null);
+      const financialNodes = getFlowNodes().filter(
+        (n) => n.module.type === "send_transaction" || n.module.type === "swap",
+      );
+      const entries = await Promise.all(
+        financialNodes.map(async (n) => {
+          try {
+            const requirement = await getVaultRequirement(
+              publicKey,
+              workflowId,
+              String(n.params.vaultNodeKey || ""),
+              n.params.useGlobalVault === true,
+            );
+            return [n.id, requirement] as const;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      if (!cancelled) {
+        setVaultRequirements(
+          Object.fromEntries(entries.filter((e): e is readonly [string, VaultRequirement] => Boolean(e))),
+        );
       }
     };
     void checkVault();
@@ -132,7 +162,7 @@ const DraggableCanvas: React.FC = () => {
       unsubWorkflowId();
       window.removeEventListener("vault-updated", onVaultUpdated);
     };
-  }, [publicKey]);
+  }, [publicKey, vaultSignature]);
 
   useEffect(() => { offsetRef.current = offset; }, [offset]);
   useEffect(() => { scaleRef.current = scale; }, [scale]);
@@ -821,7 +851,11 @@ const DraggableCanvas: React.FC = () => {
   const vaultRequiredFor = (node: FlowNode) =>
     isFinancialExecutionMode(executionMode) &&
     (node.module.type === "send_transaction" || node.module.type === "swap") &&
-    vaultConfigured === false;
+    vaultRequirements[node.id]?.configured === false;
+
+  const vaultGlobalFundedFor = (node: FlowNode) =>
+    node.params.useGlobalVault !== true &&
+    vaultRequirements[node.id]?.globalFunded === true;
 
   return (
     <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
@@ -854,6 +888,7 @@ const DraggableCanvas: React.FC = () => {
               hasError={errorNodeId === node.id}
               justSaved={savedNodeId === node.id}
               vaultRequired={vaultRequiredFor(node)}
+              vaultGlobalFunded={vaultGlobalFundedFor(node)}
               onDrag={onNodeDrag}
               onDoubleClick={onNodeDoubleClick}
               onSettings={openSettings}
@@ -925,6 +960,7 @@ const DraggableCanvas: React.FC = () => {
         <NodeSettingsModal
           node={settingsNode}
           vaultRequired={vaultRequiredFor(settingsNode)}
+          vaultGlobalFunded={vaultGlobalFundedFor(settingsNode)}
           onSave={(updatedNode) => {
             const list = getFlowNodes().map((n) => (n.id === updatedNode.id ? updatedNode : n));
             setFlowNodes(list);

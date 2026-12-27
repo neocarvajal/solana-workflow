@@ -330,6 +330,41 @@ export async function isVaultConfigured(
   return Boolean(snapshot.policyData);
 }
 
+export type VaultRequirement = {
+  /** True when the vault used by this node (global or node-scoped) has a policy. */
+  configured: boolean;
+  /** True when the workflow global vault has a policy with available balance. */
+  globalFunded: boolean;
+};
+
+/**
+ * Resolves what a transfer/swap node needs, honoring its `useGlobalVault` switch.
+ * When a node-scoped vault is missing, also reports whether the global vault
+ * already has funds so the UI can suggest enabling the switch.
+ */
+export async function getVaultRequirement(
+  owner: PublicKey,
+  workflowId: string,
+  nodeKey?: string | null,
+  useGlobalVault = false,
+  connection: Connection = appConnection,
+): Promise<VaultRequirement> {
+  const effective = await fetchVaultSnapshot(
+    owner,
+    workflowId,
+    connection,
+    useGlobalVault ? null : nodeKey,
+  );
+  if (useGlobalVault || effective.policyData) {
+    return { configured: Boolean(effective.policyData), globalFunded: false };
+  }
+  const global = await fetchVaultSnapshot(owner, workflowId, connection);
+  const hasFunds =
+    (global.tokenBalanceBaseUnits ?? BigInt(0)) > BigInt(0) ||
+    global.balanceLamports - global.rentExemptionLamports > 0;
+  return { configured: false, globalFunded: Boolean(global.policyData) && hasFunds };
+}
+
 /**
  * Waits for a signature using HTTP signature statuses only.
  *

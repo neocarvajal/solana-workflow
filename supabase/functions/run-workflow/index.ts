@@ -183,6 +183,8 @@ Deno.serve(async (req) => {
       }
     };
 
+
+
     if (!workflow) {
       return new Response(JSON.stringify({ error: "workflow required" }), {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -669,7 +671,10 @@ Deno.serve(async (req) => {
                 blockStep(stepIndex);
               } else {
                 const transferNodeKey = String(step.params.vaultNodeKey || "").trim();
-                const transferScopedWorkflowId = vaultScopeId(stableWorkflowId, transferNodeKey);
+                const useGlobalVault = step.params.useGlobalVault === true;
+                const transferScopedWorkflowId = useGlobalVault
+                  ? stableWorkflowId
+                  : vaultScopeId(stableWorkflowId, transferNodeKey);
                 const response = await fetch(`${supabaseUrl}/functions/v1/execute-vault`, {
                   method: "POST",
                   headers: {
@@ -716,7 +721,11 @@ Deno.serve(async (req) => {
                   const mappedNote =
                     vaultError === "asset_mint_mismatch"
                       ? "La bóveda autoriza otro activo. Ábrela, selecciona el activo del workflow, guarda los límites y vuelve a activar el cron."
-                      : vaultNoteMap[rawNote] || rawNote || undefined;
+                      : vaultError === "Vault policy not found" && useGlobalVault
+                        ? "La bóveda global del workflow no tiene política on-chain. Configúrala desde el panel de bóveda o desactiva «Usar bóveda global» en este nodo."
+                        : vaultError === "Vault policy not found"
+                          ? "La bóveda de este nodo no está configurada. Activa «Usar bóveda global» en el nodo si ya configuraste la bóveda del workflow."
+                          : vaultNoteMap[rawNote] || rawNote || undefined;
                   logs.push({
                     step: "send_transaction",
                     executed: false,

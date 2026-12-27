@@ -11,6 +11,7 @@ interface Props {
   hasError: boolean;
   justSaved?: boolean;
   vaultRequired?: boolean;
+  vaultGlobalFunded?: boolean;
   onDrag: (id: string, x: number, y: number) => void;
   onDoubleClick: (node: FlowNode) => void;
   onSettings: (node: FlowNode) => void;
@@ -27,6 +28,7 @@ const DraggableNode: React.FC<Props> = ({
   hasError,
   justSaved = false,
   vaultRequired = false,
+  vaultGlobalFunded = false,
   onDrag,
   onDoubleClick,
   onSettings,
@@ -149,8 +151,12 @@ const DraggableNode: React.FC<Props> = ({
           {vaultRequired && (
             <div
               className="absolute -left-1 -top-1 flex h-6 w-6 items-center justify-center rounded-full border-2 border-background bg-amber-500 text-amber-950 shadow-lg"
-              title="Configura la bóveda y sus límites antes de activar la ejecución on-chain"
-              aria-label="Requiere configurar la bóveda"
+              title={
+                vaultGlobalFunded
+                  ? "Configura la bóveda del nodo, o activa «Usar bóveda global» para usar los fondos ya disponibles en la bóveda global"
+                  : "Configura la bóveda del nodo y sus límites antes de activar la ejecución on-chain"
+              }
+              aria-label="Requiere configurar la bóveda del nodo"
             >
               <AlertTriangle className="h-3.5 w-3.5" />
             </div>

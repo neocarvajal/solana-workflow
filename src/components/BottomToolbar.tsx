@@ -1345,7 +1345,7 @@ const BottomToolbar: React.FC = () => {
 
     if (executionMode === "vault_transfer" || executionMode === "vault_dca" || executionMode === "subscription") {
       toast.info("Modo de fondos guardado", {
-        description: "Configura la bóveda y autoriza sus límites para que el cron pueda transferir dentro de ellos.",
+        description: "Configura la bóveda de cada nodo de transferencia (o activa «Usar bóveda global») y autoriza sus límites para que el cron pueda transferir dentro de ellos.",
       });
     }
 

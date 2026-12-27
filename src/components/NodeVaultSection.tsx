@@ -8,6 +8,7 @@ import { getWorkflowId } from "@/lib/workflowStore";
 import { solscanUrl, shortAddr } from "@/lib/solana";
 import { notifyTxSuccess } from "@/lib/tx-toast";
 import { supabase } from "@/integrations/supabase/client";
+import { Switch } from "@/components/ui/switch";
 import {
   depositVaultSol,
   depositVaultSpl,
@@ -48,6 +49,9 @@ type Props = {
   transferAsset?: string;
   /** Amount hint for deposit/limits. */
   amountHint?: string | number;
+  /** When true, this node uses the workflow's global vault instead of its own. */
+  useGlobalVault?: boolean;
+  onUseGlobalVaultChange?: (value: boolean) => void;
 };
 
 function fieldClass() {
@@ -63,11 +67,14 @@ export default function NodeVaultSection({
   swapToAsset,
   transferAsset,
   amountHint,
+  useGlobalVault = false,
+  onUseGlobalVaultChange,
 }: Props) {
   const wallet = useWallet();
   const { publicKey } = wallet;
   const cluster = useCluster();
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null);
+  const [globalSnapshot, setGlobalSnapshot] = useState<VaultSnapshot | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [depositAmount, setDepositAmount] = useState(String(amountHint || (nodeType === "swap" ? "1" : "0.01")));
@@ -81,7 +88,8 @@ export default function NodeVaultSection({
   const [intervalMinutes, setIntervalMinutes] = useState("15");
 
   const workflowId = getWorkflowId();
-  const scopedId = vaultScopeId(workflowId, nodeKey);
+  const vaultNodeKey = useGlobalVault ? undefined : nodeKey;
+  const scopedId = vaultScopeId(workflowId, vaultNodeKey);
   const policy: VaultPolicy | null = snapshot?.policyData || null;
   const policyAsset = policy ? findVaultAssetByMint(policy.assetMint) : null;
   const isSwap = nodeType === "swap";
@@ -97,15 +105,20 @@ export default function NodeVaultSection({
   }, [isSwap, swapFromAsset, transferAsset, policy]);
 
   const refresh = useCallback(async () => {
-    if (!publicKey || !workflowId || !nodeKey) {
+    if (!publicKey || !workflowId || (!useGlobalVault && !nodeKey)) {
       setSnapshot(null);
       return;
     }
     setBusy("refresh");
     setError(null);
     try {
-      const next = await fetchVaultSnapshot(publicKey, workflowId, undefined, nodeKey);
+      const next = await fetchVaultSnapshot(publicKey, workflowId, undefined, vaultNodeKey);
       setSnapshot(next);
+      setGlobalSnapshot(
+        !useGlobalVault && !next.policyData
+          ? await fetchVaultSnapshot(publicKey, workflowId).catch(() => null)
+          : null,
+      );
       if (next.policyData) {
         const pa = findVaultAssetByMint(next.policyData.assetMint);
         if (pa) {
@@ -121,7 +134,7 @@ export default function NodeVaultSection({
     } finally {
       setBusy(null);
     }
-  }, [publicKey, workflowId, nodeKey]);
+  }, [publicKey, workflowId, nodeKey, useGlobalVault]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
@@ -149,7 +162,7 @@ export default function NodeVaultSection({
   const handleSavePolicy = async () => {
     if (!publicKey) return setError("Conecta tu wallet");
     if (!workflowId) return setError("Guarda/publica el workflow para obtener un ID");
-    if (!nodeKey) return setError("Falta la clave del nodo");
+    if (!useGlobalVault && !nodeKey) return setError("Falta la clave del nodo");
     if (!effectiveDestination) return setError(isSwap ? "Conecta tu wallet para definir el destino del swap." : "Indica el destino del transfer.");
     if (!isAssetSupportedOnCluster(selectedAsset, cluster)) return setError(`${selectedAsset} no está disponible en ${cluster}.`);
 
@@ -180,7 +193,7 @@ export default function NodeVaultSection({
         wallet: requireWallet(),
         owner: publicKey,
         workflowId,
-        nodeKey,
+        nodeKey: vaultNodeKey,
         destination: effectiveDestination,
         maxPerRunLamports: maxPerRunBaseUnits,
         maxTotalLamports: maxTotalBaseUnits,
@@ -209,8 +222,8 @@ export default function NodeVaultSection({
       ensureCompatible();
       const amountBaseUnits = assetToBaseUnits(selectedAsset, depositAmount);
       const signature = selectedAsset === "SOL"
-        ? await depositVaultSol({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey, amountLamports: amountBaseUnits })
-        : await depositVaultSpl({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey, mint: VAULT_ASSETS[selectedAsset].mint, amountBaseUnits });
+        ? await depositVaultSol({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey: vaultNodeKey, amountLamports: amountBaseUnits })
+        : await depositVaultSpl({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey: vaultNodeKey, mint: VAULT_ASSETS[selectedAsset].mint, amountBaseUnits });
       notifyTxSuccess(`${depositAmount} ${selectedAsset} depositados`, signature);
       await refresh();
     } catch (e) {
@@ -229,8 +242,8 @@ export default function NodeVaultSection({
         : Number(snapshot.tokenBalanceBaseUnits ?? BigInt(0));
       if (amount <= 0) throw new Error("No hay fondos disponibles para retirar");
       const signature = selectedAsset === "SOL"
-        ? await withdrawVaultSol({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey, amountLamports: amount })
-        : await withdrawVaultSpl({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey, mint: VAULT_ASSETS[selectedAsset].mint, amountBaseUnits: amount });
+        ? await withdrawVaultSol({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey: vaultNodeKey, amountLamports: amount })
+        : await withdrawVaultSpl({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey: vaultNodeKey, mint: VAULT_ASSETS[selectedAsset].mint, amountBaseUnits: amount });
       notifyTxSuccess(`Fondos retirados (${selectedAsset})`, signature);
       await refresh();
     } catch (e) {
@@ -257,7 +270,7 @@ export default function NodeVaultSection({
         wallet: requireWallet(),
         owner: publicKey,
         workflowId,
-        nodeKey,
+        nodeKey: vaultNodeKey,
         outputMint,
         destination: effectiveDestination,
         inputIsNative,
@@ -288,7 +301,7 @@ export default function NodeVaultSection({
         wallet: requireWallet(),
         owner: publicKey,
         workflowId,
-        nodeKey,
+        nodeKey: vaultNodeKey,
         amountLamports: 10_000_000, // 0.01 SOL
       });
       notifyTxSuccess("Buffer de ejecución depositado (0.01 SOL)", signature, {
@@ -305,7 +318,7 @@ export default function NodeVaultSection({
     if (!publicKey || !policy) return;
     setBusy("pause"); setError(null);
     try {
-      const signature = await setVaultPaused({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey, paused: !policy.paused });
+      const signature = await setVaultPaused({ wallet: requireWallet(), owner: publicKey, workflowId, nodeKey: vaultNodeKey, paused: !policy.paused });
       notifyTxSuccess(policy.paused ? "Bóveda reactivada" : "Bóveda pausada", signature);
       await refresh();
     } catch (e) {
@@ -330,18 +343,36 @@ export default function NodeVaultSection({
     return null;
   }, [policy, effectiveDestination, selectedAsset, policyAsset]);
 
+  const globalPolicyAsset = globalSnapshot?.policyData
+    ? findVaultAssetByMint(globalSnapshot.policyData.assetMint)
+    : null;
+  const globalBalanceLabel = globalSnapshot?.policyData && globalPolicyAsset
+    ? `${baseUnitsToAmount(globalPolicyAsset.symbol, globalSnapshot.tokenBalanceBaseUnits ?? BigInt(0))} ${globalPolicyAsset.symbol}`
+    : null;
+  const globalHasFunds = Boolean(
+    globalSnapshot?.policyData &&
+    ((globalSnapshot.tokenBalanceBaseUnits ?? BigInt(0)) > BigInt(0) ||
+      globalSnapshot.balanceLamports - globalSnapshot.rentExemptionLamports > 0),
+  );
+
   return (
-    <section className="mt-5 space-y-3 rounded-xl border border-primary/20 bg-primary/5 p-3">
+    <section id="node-vault-section" className="mt-5 space-y-3 rounded-xl border border-primary/20 bg-primary/5 p-3">
       <div className="flex items-start justify-between gap-2">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground flex items-center gap-1.5">
             <Landmark className="h-3.5 w-3.5" />
-            {isSwap ? "Depósito para swap (bóveda del nodo)" : "Bóveda del nodo (transferencia)"}
+            {isSwap
+              ? "Depósito para swap (bóveda del nodo)"
+              : useGlobalVault
+                ? "Bóveda global del workflow"
+                : "Bóveda del nodo (transferencia)"}
           </p>
           <p className="mt-1 text-[11px] text-muted-foreground">
             {isSwap
               ? "Deposita aquí el token que se usará cuando el precio cumpla la condición. Esta bóveda es independiente por nodo."
-              : "Cada nodo de transferencia usa su propia bóveda. El destino queda fijado al destinatario del nodo."}
+              : useGlobalVault
+                ? "Este nodo comparte la bóveda global del workflow. Destino, activo y límites quedan fijados por esa política on-chain."
+                : "Cada nodo de transferencia usa su propia bóveda. El destino queda fijado al destinatario del nodo."}
           </p>
         </div>
         <button type="button" onClick={() => void refresh()} className="rounded-md p-1.5 hover:bg-muted" aria-label="Actualizar bóveda">
@@ -349,9 +380,33 @@ export default function NodeVaultSection({
         </button>
       </div>
 
+      {!isSwap && onUseGlobalVaultChange && (
+        <div className="flex items-center justify-between gap-3 rounded-lg bg-background/50 px-3 py-2">
+          <div className="min-w-0">
+            <p className="text-xs font-medium">Usar bóveda global</p>
+            <p className="text-[10px] text-muted-foreground">
+              Comparte la bóveda del workflow en vez de crear una propia para este nodo.
+            </p>
+          </div>
+          <Switch
+            checked={useGlobalVault}
+            onCheckedChange={onUseGlobalVaultChange}
+            aria-label="Usar bóveda global del workflow"
+          />
+        </div>
+      )}
+
       {!workflowId && (
         <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-200">
           Publica/guarda el workflow para obtener un ID antes de crear la bóveda.
+        </div>
+      )}
+
+      {!useGlobalVault && !policy && globalHasFunds && (
+        <div className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-2 text-[11px] text-sky-200">
+          Ya tienes fondos en la bóveda global{globalBalanceLabel ? ` (${globalBalanceLabel})` : ""}.
+          Puedes activar <span className="font-medium">«Usar bóveda global»</span> arriba para
+          usarlos en este nodo, o crear una bóveda propia abajo.
         </div>
       )}
 

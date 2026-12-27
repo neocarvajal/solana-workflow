@@ -80,7 +80,7 @@ export const TRIGGER_MODULES: ModuleDef[] = [
 export const STEP_MODULES: ModuleDef[] = [
   {
     type: "send_transaction", kind: "step", name: "Wallet Transfer", description: "Envía SOL o tokens SPL desde la wallet", color: "#9945FF", icon: Send,
-    defaultParams: { to: "", amount: 1, asset: "USDC", vaultNodeKey: "" }
+    defaultParams: { to: "", amount: 1, asset: "USDC", vaultNodeKey: "", useGlobalVault: false }
   },
   {
     type: "send_alert", kind: "step", name: "Alert", description: "Notifica al usuario por tus canales", color: "#F59E0B", icon: Bell,
