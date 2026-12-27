@@ -15,6 +15,8 @@ import {
   getRunningNodeId,
   getScheduledRunState,
   getWorkflowId,
+  getFlowEdges,
+  setAnimatingEdgeId,
   setAnimatingLineIndex,
   setErrorNodeId,
   setRunningNodeId,
@@ -56,12 +58,13 @@ type AutomationRow = {
 };
 
 type Outcome =
-  | { status: "success"; label: string; txSignature: string | null; failedStepIndex: number | null }
-  | { status: "skipped"; label: string; txSignature?: null; failedStepIndex: number | null }
-  | { status: "error"; label: string; txSignature?: null; failedStepIndex: number | null };
+  | { status: "success"; label: string; txSignature: string | null; failedStepIndex: number | null; logs: RunLog[] }
+  | { status: "skipped"; label: string; txSignature?: null; failedStepIndex: number | null; logs: RunLog[] }
+  | { status: "error"; label: string; txSignature?: null; failedStepIndex: number | null; logs: RunLog[] };
 
 type RunLog = {
   step?: string;
+  stepIndex?: number;
   skipped?: boolean;
   reason?: string;
   status?: number;
@@ -80,6 +83,11 @@ type RunLog = {
   detail?: string;
   payload?: { to?: string; amount?: number; asset?: string; from?: string };
   note?: string;
+  matchedRoutes?: string[];
+  takenRoutes?: string[];
+  usedDefault?: boolean;
+  branch?: string;
+  conditionMet?: boolean;
 };
 
 /** Identifiers shared by the bottom toast and the persisted bell notification. */
@@ -327,12 +335,13 @@ async function fetchOutcome(
           status: "error",
           label: run.error || "La ejecución falló",
           failedStepIndex,
+          logs,
         };
       }
 
       if (isFinancialExecutionMode(executionMode)) {
         const financial = describeFinancialOutcome(logs, txSignature);
-        return { ...financial, failedStepIndex };
+        return { ...financial, failedStepIndex, logs };
       }
 
       if (run.status === "skipped") {
@@ -340,6 +349,7 @@ async function fetchOutcome(
           status: "skipped",
           label: detail || "La condición del trigger no se cumplió",
           failedStepIndex,
+          logs,
         };
       }
 
@@ -348,6 +358,7 @@ async function fetchOutcome(
         label: detail || "Ejecución completada",
         txSignature,
         failedStepIndex,
+        logs,
       };
     }
 
@@ -361,19 +372,21 @@ async function fetchOutcome(
 
     if (fresh?.last_run_at && new Date(fresh.last_run_at).getTime() >= targetMs - 1000) {
       if (fresh.last_error) {
-        return { status: "error", label: fresh.last_error, failedStepIndex: null };
+        return { status: "error", label: fresh.last_error, failedStepIndex: null, logs: [] };
       }
       return isFinancialExecutionMode(executionMode)
         ? {
             status: "skipped",
             label: "El workflow se evaluó; no se registró ninguna transferencia",
             failedStepIndex: null,
+            logs: [],
           }
         : {
             status: "success",
             label: "Ejecución completada",
             txSignature: null,
             failedStepIndex: null,
+            logs: [],
           };
     }
 
@@ -383,36 +396,136 @@ async function fetchOutcome(
   return null;
 }
 
+type FlowNode = ReturnType<typeof getFlowNodes>[number];
+type FlowEdge = ReturnType<typeof getFlowEdges>[number];
+
+/**
+ * Rebuilds the path the cron actually took from the canvas graph and the run
+ * logs. Walking `getFlowNodes()` in array order would animate untaken branches
+ * (e.g. lighting the Default node before Ruta 1).
+ */
+function buildAnimationPath(
+  allNodes: FlowNode[],
+  edges: FlowEdge[],
+  logs: RunLog[],
+  stopNodeId: string | null,
+): { nodes: FlowNode[]; edgeIds: Array<string | null> } {
+  const nodeById = new Map(allNodes.map((node) => [node.id, node]));
+  const trigger = allNodes.find((node) => node.module.kind === "trigger") || allNodes[0];
+  if (!trigger) return { nodes: [], edgeIds: [] };
+
+  const outgoing = (source: string) =>
+    edges
+      .filter((edge) => edge.source === source && nodeById.has(edge.target))
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+
+  const executedLogs = logs.filter((log) => !log.skipped && log.step);
+  const routerLogs = executedLogs.filter((log) => log.step === "router");
+  const branchLogs = executedLogs.filter((log) => log.step === "if_else");
+  let routerCursor = 0;
+  let branchCursor = 0;
+
+  const pathNodes: FlowNode[] = [trigger];
+  const edgeIds: Array<string | null> = [];
+  const visited = new Set<string>([trigger.id]);
+  let current = trigger;
+
+  while (current.id !== stopNodeId) {
+    const candidates = outgoing(current.id);
+    if (candidates.length === 0) break;
+
+    let chosen: FlowEdge | undefined;
+    if (current.module.type === "router") {
+      const log = routerLogs[routerCursor++] || routerLogs[routerLogs.length - 1];
+      const matched = new Set(log?.matchedRoutes || []);
+      const taken = new Set(log?.takenRoutes || []);
+      chosen =
+        candidates.find((edge) => edge.routeId && matched.has(edge.routeId)) ||
+        candidates.find(
+          (edge) =>
+            (edge.label && taken.has(edge.label)) ||
+            (edge.routeId && taken.has(edge.routeId)),
+        ) ||
+        (log?.usedDefault
+          ? candidates.find((edge) => edge.isDefault || edge.routeId === "default")
+          : undefined) ||
+        candidates[0];
+    } else if (current.module.type === "if_else") {
+      const log = branchLogs[branchCursor++] || branchLogs[branchLogs.length - 1];
+      const branch = log?.branch || (log?.conditionMet ? "true" : "false");
+      const taken = new Set(log?.takenRoutes || []);
+      chosen =
+        candidates.find((edge) => edge.routeId === branch) ||
+        candidates.find(
+          (edge) =>
+            (edge.label && taken.has(edge.label)) ||
+            (edge.routeId && taken.has(edge.routeId)),
+        ) ||
+        candidates[0];
+    } else {
+      const nextLog = executedLogs[pathNodes.length - 1];
+      chosen =
+        (nextLog &&
+          candidates.find(
+            (edge) => nodeById.get(edge.target)?.module.type === nextLog.step,
+          )) ||
+        candidates[0];
+    }
+
+    if (!chosen) break;
+    edgeIds.push(chosen.id);
+    const next = nodeById.get(chosen.target);
+    if (!next || visited.has(next.id)) break;
+    visited.add(next.id);
+    pathNodes.push(next);
+    current = next;
+  }
+
+  return { nodes: pathNodes, edgeIds };
+}
+
 async function animateNodes(
   isCancelled: () => boolean,
   stopIndex: number | null = null,
   quick = false,
+  logs: RunLog[] = [],
 ) {
-  const nodes = getFlowNodes();
+  const allNodes = getFlowNodes();
   // A manual "Ejecutar" is already driving the canvas; do not fight it.
-  if (nodes.length === 0 || getRunningNodeId()) return;
+  if (allNodes.length === 0 || getRunningNodeId()) return;
 
-  const validStop = stopIndex !== null && stopIndex >= 0 && stopIndex < nodes.length;
-  const last = validStop ? (stopIndex as number) : nodes.length - 1;
+  const validStop = stopIndex !== null && stopIndex >= 0 && stopIndex < allNodes.length;
+  const stopNodeId = validStop ? allNodes[stopIndex as number].id : null;
+  const edges = getFlowEdges();
+  const path = buildAnimationPath(allNodes, edges, logs, stopNodeId);
+  const useGraphPath = edges.length > 0 && path.nodes.length > 1;
+  const nodes = useGraphPath ? path.nodes : allNodes;
+  const edgeIds = useGraphPath ? path.edgeIds : [];
+  const last = nodes.length - 1;
   const nodeMs = quick ? 350 : 650;
-  const lineMs = quick ? 250 : 450;
+  const lineMs = quick ? 550 : 900;
 
   for (let i = 0; i <= last; i++) {
     if (isCancelled()) break;
     setRunningNodeId(nodes[i].id);
+    setAnimatingEdgeId(null);
     setAnimatingLineIndex(-1);
     await sleep(nodeMs);
 
     if (i < last) {
       if (isCancelled()) break;
       setRunningNodeId(null);
-      setAnimatingLineIndex(i);
+      const edgeId = edgeIds[i] ?? null;
+      // Branched canvases only honor animatingEdgeId; linear ones accept both.
+      setAnimatingEdgeId(edgeId);
+      setAnimatingLineIndex(edgeId ? -1 : i);
       await sleep(lineMs);
     }
   }
 
   if (!isCancelled()) {
     setRunningNodeId(null);
+    setAnimatingEdgeId(null);
     setAnimatingLineIndex(-1);
   }
 }
@@ -556,7 +669,7 @@ const ScheduledExecutionWatcher: React.FC = () => {
       const stopIndex = outcome
         ? nodeIndexForFailedStep(getFlowNodes(), outcome.failedStepIndex)
         : null;
-      await animateNodes(isCancelled, stopIndex, quick);
+      await animateNodes(isCancelled, stopIndex, quick, outcome?.logs ?? []);
       if (cancelled) return;
 
       if (stopIndex !== null && outcome?.status === "error") {
@@ -744,6 +857,7 @@ const ScheduledExecutionWatcher: React.FC = () => {
       if (queued) toast.dismiss(queued.toastId);
       setScheduledRunState({ status: "idle" });
       setRunningNodeId(null);
+      setAnimatingEdgeId(null);
       setAnimatingLineIndex(-1);
     };
   }, [owner]);
