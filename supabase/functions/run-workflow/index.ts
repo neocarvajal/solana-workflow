@@ -1171,7 +1171,8 @@ Deno.serve(async (req) => {
       const branched = isBranchedGraph(normalizedGraph.nodes, normalizedGraph.edges);
       if (!branched) {
         const ordered = orderLinearGraphNodes(stepNodes, normalizedGraph.edges);
-        await runLinear(ordered);
+        const linearIndexById = new Map(normalizedGraph.nodes.map((n, i) => [n.id, i]));
+        await runLinear(ordered, linearIndexById);
       } else {
         const graphRes = await executeWorkflowGraph(normalizedGraph.nodes, normalizedGraph.edges, executionContext, {
           resolveTemplates,
