@@ -35,6 +35,9 @@ const DUE_POLL_MS = 600;
 const NEAR_DUE_MS = 20_000;
 const CLAIM_TIMEOUT_MS = 90_000;
 const RESULT_TIMEOUT_MS = 90_000;
+/** Wait briefly for live progress events before falling back to replay mode. */
+const LIVE_FIRST_EVENT_MS = 2_500;
+const LIVE_DONE_TIMEOUT_MS = 25_000;
 /** Give the bottom toast time to be read/clicked before the bell takes over. */
 const TOAST_MIN_VISIBLE_MS = 8_000;
 /** Stop watching for the bell row if the server never persisted one. */
@@ -530,6 +533,94 @@ async function animateNodes(
   }
 }
 
+/**
+ * Mirrors the cron's live step broadcasts so each node lights up right before
+ * the server executes it (including external alerts like Telegram), instead of
+ * replaying the whole run after it already finished.
+ */
+async function animateLiveRun(
+  row: AutomationRow,
+  scheduledFor: string,
+  isCancelled: () => boolean,
+): Promise<boolean> {
+  if (!row.workflow_id) return false;
+
+  const channel = supabase.channel(`workflow-progress:${row.workflow_id}`);
+  let sawEvents = false;
+  let accumulatedLogs: RunLog[] = [];
+  let lastStepIndex = -1;
+  let firstTimer: ReturnType<typeof setTimeout> | undefined;
+  let doneTimer: ReturnType<typeof setTimeout> | undefined;
+  let settle: ((ok: boolean) => void) | null = null;
+  const finished = new Promise<boolean>((resolve) => {
+    settle = (ok: boolean) => {
+      if (firstTimer) clearTimeout(firstTimer);
+      if (doneTimer) clearTimeout(doneTimer);
+      resolve(ok);
+      settle = null;
+    };
+  });
+  const complete = (ok: boolean) => settle?.(ok);
+
+  firstTimer = setTimeout(() => {
+    if (!sawEvents) complete(false);
+  }, LIVE_FIRST_EVENT_MS);
+
+  channel.on("broadcast", { event: "node" }, ({ payload }) => {
+    if (payload?.scheduledFor !== scheduledFor) return;
+    const stepIndex = Number(payload.stepIndex);
+    if (!Number.isFinite(stepIndex)) return;
+    sawEvents = true;
+    if (firstTimer) { clearTimeout(firstTimer); firstTimer = undefined; }
+    if (doneTimer) clearTimeout(doneTimer);
+    doneTimer = setTimeout(() => complete(true), LIVE_DONE_TIMEOUT_MS);
+    lastStepIndex = stepIndex;
+    const nodes = getFlowNodes();
+    setAnimatingEdgeId(null);
+    setAnimatingLineIndex(-1);
+    setRunningNodeId(nodes[stepIndex]?.id ?? null);
+  });
+
+  channel.on("broadcast", { event: "after" }, ({ payload }) => {
+    if (payload?.scheduledFor !== scheduledFor) return;
+    sawEvents = true;
+    if (Array.isArray(payload.logs)) accumulatedLogs = payload.logs as RunLog[];
+    const nodes = getFlowNodes();
+    const path = buildAnimationPath(nodes, getFlowEdges(), accumulatedLogs, null);
+    const pos = path.nodes.findIndex((node) => node.id === nodes[lastStepIndex]?.id);
+    const edgeId = pos >= 0 ? (path.edgeIds[pos] ?? null) : null;
+    setRunningNodeId(null);
+    setAnimatingEdgeId(edgeId);
+    setAnimatingLineIndex(edgeId ? -1 : pos);
+  });
+
+  channel.on("broadcast", { event: "done" }, ({ payload }) => {
+    if (payload?.scheduledFor !== scheduledFor) return;
+    sawEvents = true;
+    setAnimatingEdgeId(null);
+    setAnimatingLineIndex(-1);
+    complete(true);
+  });
+
+  channel.subscribe((status) => {
+    if (
+      (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") &&
+      !sawEvents
+    ) {
+      complete(false);
+    }
+  });
+
+  const sawLive = await finished;
+  await channel.unsubscribe().catch(() => undefined);
+  if (isCancelled() || !sawLive) {
+    setRunningNodeId(null);
+    setAnimatingEdgeId(null);
+    setAnimatingLineIndex(-1);
+  }
+  return sawLive && !isCancelled();
+}
+
 function nextDelay(nextRunAt: string | null) {
   if (!nextRunAt) return IDLE_POLL_MS;
   const remaining = new Date(nextRunAt).getTime() - Date.now();
@@ -655,9 +746,10 @@ const ScheduledExecutionWatcher: React.FC = () => {
         message: null,
       });
 
-      // The server result is needed before animating so a failed or skipped
-      // transfer can stop the canvas on that node instead of walking into the
-      // Alert step (the cron already decided not to run it).
+      // Start live progress animation immediately; in parallel, wait for the
+      // persisted result so toasts and error nodes stay accurate. If the cron
+      // is not emitting live progress, replay the path from the final logs.
+      const livePromise = animateLiveRun(row, scheduledFor, isCancelled);
       const outcome = await fetchOutcome(
         row.id,
         scheduledFor,
@@ -669,8 +761,12 @@ const ScheduledExecutionWatcher: React.FC = () => {
       const stopIndex = outcome
         ? nodeIndexForFailedStep(getFlowNodes(), outcome.failedStepIndex)
         : null;
-      await animateNodes(isCancelled, stopIndex, quick, outcome?.logs ?? []);
+      const sawLive = await livePromise;
       if (cancelled) return;
+      if (!sawLive) {
+        await animateNodes(isCancelled, stopIndex, quick, outcome?.logs ?? []);
+        if (cancelled) return;
+      }
 
       if (stopIndex !== null && outcome?.status === "error") {
         const nodes = getFlowNodes();

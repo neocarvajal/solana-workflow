@@ -138,6 +138,51 @@ Deno.serve(async (req) => {
     const vaultExecutionEnabled = Deno.env.get("VAULT_EXECUTION_ENABLED") === "true";
     const sb = supabaseUrl && serviceKey ? createClient(supabaseUrl, serviceKey) : null;
 
+    // Cron visual pacing: when the app is listening on the progress channel,
+    // hold each node for a short highlight window, run the step (which is when
+    // external effects such as Telegram alerts are delivered), then hold the
+    // edge travel before the next node. If nobody is subscribed, pacing and
+    // broadcasts are disabled so scheduled runs keep their normal latency.
+    const NODE_HIGHLIGHT_MS = Number(Deno.env.get("STEP_NODE_MS") || 450);
+    const EDGE_TRAVEL_MS = Number(Deno.env.get("STEP_EDGE_MS") || 650);
+    const MAX_PACED_STEPS = 12;
+    const progressChannelId = scheduledFor && sb
+      ? `workflow-progress:${stableWorkflowId || workflowId || "unknown"}`
+      : null;
+    const progressChannel = progressChannelId ? sb.channel(progressChannelId) : null;
+    const progressReady = progressChannel
+      ? new Promise<boolean>((resolve) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            resolve(ok);
+          };
+          timer = setTimeout(() => finish(false), 1000);
+          progressChannel.subscribe((status: string) => {
+            if (status === "SUBSCRIBED") finish(true);
+            else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") finish(false);
+          });
+        })
+      : Promise.resolve(false);
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    let paced = false;
+    let pacedSteps = 0;
+    const emitProgress = async (event: string, payload: Record<string, unknown>) => {
+      if (!progressChannel || !paced) return;
+      try {
+        await progressChannel.send({
+          type: "broadcast",
+          event,
+          payload: { scheduledFor, ...payload },
+        });
+      } catch (error) {
+        console.warn("Could not broadcast workflow progress", error);
+      }
+    };
+
     if (!workflow) {
       return new Response(JSON.stringify({ error: "workflow required" }), {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1091,6 +1136,24 @@ Deno.serve(async (req) => {
         }
       };
 
+      paced = await progressReady;
+      const pacedExecuteStep = async (
+        stepIndex: number,
+        step: Step,
+        cursor: FlowCursor | null,
+        opts?: Parameters<typeof executeStep>[3],
+      ) => {
+        if (!paced || pacedSteps >= MAX_PACED_STEPS) {
+          return executeStep(stepIndex, step, cursor, opts);
+        }
+        pacedSteps += 1;
+        await emitProgress("node", { stepIndex });
+        await wait(NODE_HIGHLIGHT_MS);
+        await executeStep(stepIndex, step, cursor, opts);
+        await emitProgress("after", { stepIndex, logs });
+        if (!stopProcessing) await wait(EDGE_TRAVEL_MS);
+      };
+
       const runLinear = async (nodes: WorkflowNodeData[], indexById?: Map<string, number>) => {
         const descriptors = nodes.map((n) => ({ type: n.type, params: n.params || {} }));
         const cursor = new FlowCursor(nodes.length);
@@ -1098,7 +1161,7 @@ Deno.serve(async (req) => {
           const localIdx = cursor.index;
           const node = nodes[localIdx];
           const globalIdx = indexById?.get(node.id) ?? localIdx;
-          await executeStep(globalIdx, { type: node.type, params: node.params || {} }, cursor, {
+          await pacedExecuteStep(globalIdx, { type: node.type, params: node.params || {} }, cursor, {
             stepDescriptors: descriptors,
           });
           cursor.advance();
@@ -1118,7 +1181,7 @@ Deno.serve(async (req) => {
             for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
             Object.assign(executionContext, context);
             if (node.kind === "trigger") return {};
-            await executeStep(nodeIndex, { type: node.type, params: node.params || {} }, null, { stopBranchOnConditionFail: true });
+            await pacedExecuteStep(nodeIndex, { type: node.type, params: node.params || {} }, null, { stopBranchOnConditionFail: true });
             const stopBranch = Boolean((executionContext as any).__stopBranch);
             delete (executionContext as any).__stopBranch;
             // Sync back
@@ -1148,6 +1211,10 @@ Deno.serve(async (req) => {
         for (const k of Object.keys(executionContext)) delete (executionContext as any)[k];
         Object.assign(executionContext, graphRes.finalContext as any);
       }
+    }
+    if (paced) await emitProgress("done", { logs });
+    if (progressChannel) {
+      try { await progressChannel.unsubscribe(); } catch { /* best effort */ }
     }
     const txSignature =
       logs.find(
